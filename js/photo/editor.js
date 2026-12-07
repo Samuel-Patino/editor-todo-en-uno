@@ -1,0 +1,541 @@
+// Editor de foto — núcleo: escenario, render no destructivo, historial, exportación sin pérdida.
+import { h, $, toast, busy, canvas, cloneCanvas, scaledCanvas, canvasToBlob, saveBlob, loadImageFile, canvasFits, tabsBar, clamp, choose, modal } from '../core/ui.js';
+import { icon } from '../core/icons.js';
+import { GLRenderer, defaultAdj, addAdj, isAdjIdentity, curvesLUT, curvesIdentity, defaultCurves, renderFull, EFFECTS_NEED_MIPS, sharedRenderer } from '../core/gl.js';
+import { getFilter, aspectValue } from '../core/presets.js';
+import { OverlayController, drawObj } from '../core/overlay.js';
+import { basicTools } from './tools-basic.js';
+import { beautyTools } from './tools-beauty.js';
+import { objectTools } from './tools-objects.js';
+
+const PREV_MAX = 2048;
+
+export function defaultState() {
+  return {
+    adj: defaultAdj(), filter: { id: 'none', amount: 1 }, effect: { id: 0, amount: 0.5 }, curves: defaultCurves(),
+    frame: { id: 'none', color: '#ffffff', size: 0.04 }, canvas: { aspect: null, bg: 'color', color: '#ffffff', margin: 0, image: null },
+    overlays: [],
+  };
+}
+export function cloneState(s) {
+  const c = { ...s };
+  c.adj = structuredClone(s.adj); c.filter = { ...s.filter }; c.effect = { ...s.effect }; c.curves = structuredClone(s.curves);
+  c.frame = { ...s.frame }; c.canvas = { ...s.canvas };
+  c.overlays = s.overlays.map((o) => ({ ...o, paths: o.paths ? o.paths.map((p) => ({ ...p, pts: p.pts.slice() })) : undefined }));
+  return c;
+}
+
+export class PhotoEditor {
+  constructor(root, { onExit }) {
+    this.root = root; this.onExit = onExit;
+    this.state = defaultState();
+    this.history = []; this.hIndex = -1;
+    this.tool = null; this.toolSrc = null; this.disp = null; this.pointerTool = null;
+    this.view = { z: 1, tx: 0, ty: 0 };
+    this.pointers = new Map();
+    this.tools = [...basicTools, ...beautyTools, ...objectTools];
+    this.buildUI();
+    this.ov = new OverlayController({
+      getObjects: () => this.state.overlays,
+      getSize: () => ({ W: this.geo.SW, H: this.geo.SH }),
+      onChange: (kind, o) => {
+        if (kind === 'delete') { this.state.overlays = this.state.overlays.filter((x) => x !== o); this.commit('Borrar capa'); }
+        if (kind === 'commit') this.commit('Mover capa');
+        this.requestRender();
+      },
+      onSelect: (o) => { this.requestRender(); this.onOverlaySelect && this.onOverlaySelect(o); },
+      onEdit: (o) => this.editOverlay && this.editOverlay(o),
+    });
+    this._ro = new ResizeObserver(() => this.layout());
+    this._ro.observe(this.wrap);
+  }
+
+  // ---------------- UI
+  buildUI() {
+    const back = h('button', { class: 'tb-btn', onclick: () => this.exit() }, icon('back'));
+    this.btnUndo = h('button', { class: 'tb-btn', onclick: () => this.undo(), disabled: true }, icon('undo'));
+    this.btnRedo = h('button', { class: 'tb-btn', onclick: () => this.redo(), disabled: true }, icon('redo'));
+    const cmp = h('button', { class: 'tb-btn', title: 'Mantén para ver el original' }, icon('compare'));
+    const startCmp = (e) => { e.preventDefault(); this.comparing = true; this.requestRender(); };
+    const endCmp = () => { if (this.comparing) { this.comparing = false; this.requestRender(); } };
+    cmp.addEventListener('pointerdown', startCmp); cmp.addEventListener('pointerup', endCmp); cmp.addEventListener('pointerleave', endCmp);
+    const exp = h('button', { class: 'btn-export', onclick: () => this.exportDialog() }, 'Exportar');
+    this.topbar = h('div', { class: 'topbar' }, back, h('div', { class: 'grow' }), this.btnUndo, this.btnRedo, cmp, exp);
+
+    this.bgC = h('canvas', { class: 'bg' });
+    this.glC = h('canvas', { class: 'gl' });
+    this.ovC = h('canvas', { class: 'ov' });
+    this.stage = h('div', { class: 'stage' }, this.bgC, this.glC, this.ovC);
+    this.cmpLabel = h('div', { class: 'compare-label hidden' }, 'Original');
+    this.wrap = h('div', { class: 'stage-wrap checker' }, this.stage, this.cmpLabel);
+    this.gl = new GLRenderer(this.glC);
+
+    this.panelTitle = h('div', { class: 'title' });
+    this.panelHead = h('div', { class: 'panel-head hidden' },
+      h('button', { class: 'tb-btn', onclick: () => this.closeTool(false) }, icon('close')), this.panelTitle,
+      h('button', { class: 'tb-btn', onclick: () => this.closeTool(true) }, icon('check')));
+    this.panel = h('div', { class: 'panel' });
+    this.tabsBox = h('div');
+    this.bottom = h('div', { class: 'bottom' }, this.panelHead, this.panel, this.tabsBox);
+    this.root.append(this.topbar, this.wrap, this.bottom);
+    this.showMainTabs();
+
+    const ov = this.ovC;
+    ov.addEventListener('pointerdown', (e) => this.onPointer('down', e));
+    ov.addEventListener('pointermove', (e) => this.onPointer('move', e));
+    ov.addEventListener('pointerup', (e) => this.onPointer('up', e));
+    ov.addEventListener('pointercancel', (e) => this.onPointer('up', e));
+    ov.addEventListener('pointerleave', () => { this.hover = null; this.requestRender(); });
+    this.wrap.addEventListener('wheel', (e) => { e.preventDefault(); this.zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
+  }
+
+  mainTabs() {
+    return [
+      { id: 'auto', label: 'Retoque IA', icon: 'sparkle' },
+      { id: 'templates', label: 'Plantillas', icon: 'template' },
+      { id: 'g:beauty', label: 'Retoques', icon: 'face' },
+      { id: 'filters', label: 'Filtros', icon: 'filter' },
+      { id: 'g:adjust', label: 'Ajustes', icon: 'adjust' },
+      { id: 'g:remove', label: 'Remover', icon: 'eraser' },
+      { id: 'effects', label: 'Efectos', icon: 'effects' },
+      { id: 'draw', label: 'Dibujar', icon: 'brush' },
+      { id: 'text', label: 'Texto', icon: 'text' },
+      { id: 'stickers', label: 'Stickers', icon: 'sticker' },
+      { id: 'g:ai', label: 'Herramientas IA', icon: 'ai' },
+      { id: 'frames', label: 'Marcos', icon: 'frame' },
+      { id: 'canvas', label: 'Lienzo', icon: 'canvas' },
+    ];
+  }
+  groups() {
+    return {
+      beauty: [
+        { id: 'look', label: 'Look IA', icon: 'look', soon: true }, { id: 'face', label: 'Cara', icon: 'face' }, { id: 'eyes', label: 'Ojos', icon: 'eye' },
+        { id: 'nose', label: 'Nariz', icon: 'nose' }, { id: 'brows', label: 'Cejas', icon: 'brow' }, { id: 'mouth', label: 'Boca', icon: 'lips' },
+        { id: 'reshape', label: 'Reshape', icon: 'reshape' }, { id: 'makeup', label: 'Maquillaje', icon: 'makeup' }, { id: 'retouch', label: 'Retoque piel', icon: 'heal' },
+        { id: 'wrinkles', label: 'Arrugas', icon: 'wrinkle' }, { id: 'facelift', label: 'Facelift', icon: 'lift' }, { id: 'hideface', label: 'Ocultar cara', icon: 'hide' },
+        { id: 'skintone', label: 'Tono de piel', icon: 'skin' }, { id: 'expression', label: 'Expresión', icon: 'smile' }, { id: 'body', label: 'Cuerpo manual', icon: 'body' },
+        { id: 'brush', label: 'Pincel', icon: 'brush' },
+      ],
+      adjust: [
+        { id: 'crop', label: 'Recortar', icon: 'crop' }, { id: 'select', label: 'Seleccionar', icon: 'select' }, { id: 'smartfix', label: 'Arreglo inteligente', icon: 'magic' },
+        { id: 'light', label: 'Luz', icon: 'sun' }, { id: 'color', label: 'Color', icon: 'palette' }, { id: 'detail', label: 'Detalle', icon: 'enhance' },
+        { id: 'enhance', label: 'Mejorar calidad', icon: 'enhance' }, { id: 'enhanceface', label: 'Mejorar cara', icon: 'face' }, { id: 'flash', label: 'Flash', icon: 'flash' },
+        { id: 'deshine', label: 'Quitar brillo', icon: 'skin' }, { id: 'hsl', label: 'HSL', icon: 'palette' }, { id: 'curves', label: 'Curvas', icon: 'reshape' },
+      ],
+      remove: [{ id: 'remove', label: 'Normal', icon: 'eraser' }, { id: 'magicremove', label: 'Mágico', icon: 'magic' }, { id: 'mosaic', label: 'Mosaico', icon: 'mosaic' }],
+      ai: [
+        { id: 'cutout', label: 'Recorte de fondo', icon: 'cutout' }, { id: 'expand', label: 'Expandir', icon: 'expand' }, { id: 'aiedit', label: 'Editor IA', icon: 'ai', soon: true },
+        { id: 'art', label: 'Arte IA', icon: 'palette', soon: true }, { id: 'avatar', label: 'Avatares', icon: 'avatar', soon: true },
+      ],
+    };
+  }
+  showMainTabs() {
+    this.tabsBox.innerHTML = '';
+    const bar = tabsBar(this.mainTabs(), (id) => {
+      if (id.startsWith('g:')) this.showGroup(id.slice(2)); else this.openTool(id);
+    });
+    this.tabsBox.append(bar);
+  }
+  showGroup(g) {
+    this.tabsBox.innerHTML = '';
+    const items = [{ id: '__back', label: 'Atrás', icon: 'back' }, ...this.groups()[g]];
+    const bar = tabsBar(items, (id) => { if (id === '__back') this.showMainTabs(); else this.openTool(id); });
+    this.tabsBox.append(bar);
+    this.currentGroup = g;
+  }
+
+  // ---------------- carga
+  async load(file) {
+    const b = busy('Abriendo foto…');
+    try {
+      this.file = file;
+      const bmp = await loadImageFile(file);
+      const W = bmp.width, H = bmp.height;
+      if (!canvasFits(W, H)) {
+        b.close();
+        const ok = await choose(`Esta foto (${W}×${H}) supera el límite de este navegador.`, [
+          { id: 'down', label: 'Abrir reducida', desc: 'Se reducirá al máximo que admite el dispositivo' }, { id: 'no', label: 'Cancelar' }]);
+        if (ok !== 'down') return this.exit();
+      }
+      let base = canvas(W, H);
+      if (!canvasFits(W, H)) { let s = 1; while (!canvasFits(Math.round(W * s), Math.round(H * s)) && s > 0.2) s *= 0.85; base = canvas(W * s, H * s); }
+      base.getContext('2d').drawImage(bmp, 0, 0, base.width, base.height);
+      this.orig = base;
+      this.origPrev = scaledCanvas(base, PREV_MAX);
+      this.origType = file.type;
+      this.setBase(base, { noHistory: true });
+      this.pushHistory('Abrir');
+      this.layout();
+      toast(`${W} × ${H} px · se exporta a resolución completa`);
+    } catch (err) {
+      console.error(err); toast('No se pudo abrir la imagen: ' + err.message, 4000);
+    } finally { b.close(); }
+  }
+
+  setBase(c, { noHistory = false, label = 'Editar' } = {}) {
+    this.base = c;
+    this.basePrev = scaledCanvas(c, PREV_MAX);
+    this.prevScale = this.basePrev.width / c.width;
+    this.srcVersion = (this.srcVersion || 0) + 1;
+    this.faces = null; this.segCache = null;
+    if (!noHistory) this.pushHistory(label);
+    this.layout();
+  }
+
+  // ---------------- geometría del escenario
+  computeGeo(iw, ih, plain = false) {
+    const st = this.state, m = Math.min(iw, ih);
+    let pl = 0, pr = 0, pt = 0, pb = 0;
+    const fr = plain ? { id: 'none' } : st.frame;
+    if (fr.id === 'border' || fr.id === 'rounded') pl = pr = pt = pb = Math.round(m * fr.size);
+    if (fr.id === 'polaroid') { pl = pr = pt = Math.round(m * 0.06); pb = Math.round(m * 0.24); }
+    if (fr.id === 'film') { pl = pr = Math.round(m * 0.025); pt = pb = Math.round(m * 0.11); }
+    if (fr.id === 'shadow') pl = pr = pt = pb = Math.round(m * 0.08);
+    const cw = iw + pl + pr, ch = ih + pt + pb;
+    let SW = cw, SH = ch;
+    const A = plain ? null : aspectValue(st.canvas.aspect);
+    if (A) { if (cw / ch > A) SH = Math.round(cw / A); else SW = Math.round(ch * A); }
+    if (!plain && st.canvas.margin > 0) { const k = 1 / (1 - st.canvas.margin); SW = Math.round(SW * k); SH = Math.round(SH * k); }
+    const cx = Math.round((SW - cw) / 2), cy = Math.round((SH - ch) / 2);
+    return { SW, SH, content: { x: cx, y: cy, w: cw, h: ch }, img: { x: cx + pl, y: cy + pt, w: iw, h: ih }, iw, ih };
+  }
+
+  layout() {
+    if (!this.base) return;
+    const ww = this.wrap.clientWidth, wh = this.wrap.clientHeight;
+    if (!ww || !wh) return;
+    const dims = this.toolDims || [this.base.width, this.base.height];
+    this.geo = this.computeGeo(dims[0], dims[1], !!this.plainStage);
+    const g = this.geo;
+    const k = Math.min((ww - 24) / g.SW, (wh - 24) / g.SH);
+    this.k = k;
+    const cw = g.SW * k, chh = g.SH * k;
+    this.stageCss = { w: cw, h: chh, x: (ww - cw) / 2, y: (wh - chh) / 2 };
+    Object.assign(this.stage.style, { width: cw + 'px', height: chh + 'px' });
+    this.applyView();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    this.dpr = dpr;
+    this.bgC.width = this.ovC.width = Math.round(cw * dpr); this.bgC.height = this.ovC.height = Math.round(chh * dpr);
+    Object.assign(this.bgC.style, { left: 0, top: 0, width: cw + 'px', height: chh + 'px' });
+    const ir = g.img;
+    Object.assign(this.glC.style, { left: ir.x * k + 'px', top: ir.y * k + 'px', width: ir.w * k + 'px', height: ir.h * k + 'px' });
+    const maxPx = 4096;
+    let gw = Math.round(ir.w * k * dpr * this.view.z), ghh = Math.round(ir.h * k * dpr * this.view.z);
+    const s = Math.min(1, maxPx / Math.max(gw, ghh));
+    this.gl.resize(Math.max(1, gw * s), Math.max(1, ghh * s));
+    this.requestRender();
+  }
+  applyView() {
+    const v = this.view, s = this.stageCss; if (!s) return;
+    this.stage.style.transform = `translate(${s.x + v.tx}px,${s.y + v.ty}px) scale(${v.z})`;
+  }
+  zoomAt(cx, cy, f) {
+    const r = this.wrap.getBoundingClientRect();
+    const v = this.view, nz = clamp(v.z * f, 1, 8);
+    const px = cx - r.left - this.stageCss.x, py = cy - r.top - this.stageCss.y;
+    v.tx = px - ((px - v.tx) * nz) / v.z; v.ty = py - ((py - v.ty) * nz) / v.z; v.z = nz;
+    if (nz === 1) { v.tx = 0; v.ty = 0; }
+    this.applyView();
+    clearTimeout(this._zt); this._zt = setTimeout(() => this.layout(), 150);
+  }
+  resetView() { this.view = { z: 1, tx: 0, ty: 0 }; this.layout(); }
+
+  /** px de pantalla → coords de escenario y de imagen (px de la imagen base) */
+  toStage(e) {
+    const r = this.ovC.getBoundingClientRect();
+    const sx = ((e.clientX - r.left) / r.width) * this.geo.SW, sy = ((e.clientY - r.top) / r.height) * this.geo.SH;
+    const ir = this.geo.img;
+    const ix = sx - ir.x, iy = sy - ir.y;
+    return { sx, sy, ix, iy, nx: ix / ir.w, ny: iy / ir.h, uiScale: this.geo.SW / r.width };
+  }
+
+  onPointer(kind, e) {
+    if (!this.base) return;
+    const p = this.toStage(e);
+    if (kind === 'down') { this.ovC.setPointerCapture(e.pointerId); this.pointers.set(e.pointerId, [e.clientX, e.clientY]); }
+    if (kind === 'move' && this.pointers.has(e.pointerId)) this.pointers.set(e.pointerId, [e.clientX, e.clientY]);
+    this.hover = p;
+    // gesto de 2 dedos → zoom/desplazar vista (salvo si hay una capa seleccionada)
+    if (this.pointers.size >= 2 && !(this.ov.sel && !this.pointerTool)) {
+      const [a, b] = [...this.pointers.values()];
+      const d = Math.hypot(b[0] - a[0], b[1] - a[1]), c = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      if (kind === 'down' || !this.gesture) { this.gesture = { d, c }; this.pointerTool && this.pointerTool.cancel && this.pointerTool.cancel(); }
+      else {
+        this.zoomAt(c[0], c[1], d / this.gesture.d);
+        this.view.tx += c[0] - this.gesture.c[0]; this.view.ty += c[1] - this.gesture.c[1];
+        if (this.view.z === 1) { this.view.tx = 0; this.view.ty = 0; }
+        this.applyView();
+        this.gesture = { d, c };
+      }
+      if (kind === 'up') { this.pointers.delete(e.pointerId); if (this.pointers.size < 2) this.gesture = null; }
+      return;
+    }
+    if (kind === 'up') { this.pointers.delete(e.pointerId); if (this.pointers.size < 2) this.gesture = null; }
+    if (this.gesture) return;
+    if (this.pointerTool) { this.pointerTool[kind] && this.pointerTool[kind](p, e); this.requestRender(); return; }
+    if (kind === 'down') {
+      const hit = this.ov.down(p.sx, p.sy, e, null, p.uiScale);
+      if (!hit) {
+        const now = performance.now();
+        if (this._lastTap && now - this._lastTap < 300 && this.view.z !== 1) this.resetView();
+        this._lastTap = now;
+      }
+    } else if (kind === 'move') this.ov.move(p.sx, p.sy, e);
+    else this.ov.up(p.sx, p.sy, e);
+    this.requestRender();
+  }
+
+  // ---------------- render
+  requestRender() {
+    if (this._raf) return;
+    this._raf = requestAnimationFrame(() => { this._raf = 0; this.render(); });
+  }
+  effectiveAdj(state = this.state) {
+    const f = getFilter(state.filter.id);
+    return addAdj(state.adj, f.adj, state.filter.amount);
+  }
+  glParams(state = this.state) {
+    const adj = this.effectiveAdj(state);
+    const lutOn = !curvesIdentity(state.curves);
+    if (lutOn) this.gl.uploadLUT(curvesLUT(state.curves));
+    const eff = state.effect.id ? state.effect : null;
+    const mips = (eff && EFFECTS_NEED_MIPS.has(eff.id)) || adj.clarity || adj.glow;
+    return { adj, lut: lutOn, effect: eff, mips: !!mips };
+  }
+  render() {
+    if (!this.base || !this.geo) return;
+    const src = this.comparing ? this.origPrev : this.toolSrc || this.basePrev;
+    this.cmpLabel.classList.toggle('hidden', !this.comparing);
+    const p = this.glParams();
+    const key = src === this.basePrev ? 'b' + this.srcVersion : src === this.origPrev ? 'orig' : 'tool';
+    if (this._texKey !== key || src === this.toolSrc && this.toolSrcDirty || this._texMips !== p.mips) {
+      this._tex = this.gl.upload('src', src, { mips: p.mips });
+      this._texKey = key; this._texMips = p.mips; this.toolSrcDirty = false;
+    }
+    if (this.disp && !this.comparing) this.gl.uploadDisp(this.disp);
+    this.gl.clear();
+    this.gl.draw({
+      tex: this._tex, adj: this.comparing ? null : p.adj, lut: !this.comparing && p.lut, effect: this.comparing ? null : p.effect,
+      disp: !!this.disp && !this.comparing, time: 0, fullSize: [this.geo.iw, this.geo.ih],
+    });
+    this.drawBg(this.bgC.getContext('2d'), this.bgC.width / this.geo.SW, true);
+    const o = this.ovC.getContext('2d');
+    o.setTransform(1, 0, 0, 1, 0, 0);
+    o.clearRect(0, 0, this.ovC.width, this.ovC.height);
+    const sc = this.ovC.width / this.geo.SW;
+    o.setTransform(sc, 0, 0, sc, 0, 0);
+    if (!this.plainStage) this.drawFrameTop(o);
+    if (!this.comparing && !this.hideOverlays) for (const ob of this.state.overlays) drawObj(o, ob, this.geo.SW, this.geo.SH);
+    const ui = this.geo.SW / (this.ovC.getBoundingClientRect().width || 1);
+    if (!this.pointerTool && !this.comparing) this.ov.drawUI(o, ui);
+    if (this.tool && this.tool.drawUI) this.tool.drawUI(this, o, ui);
+  }
+
+  // fondo (lienzo) + marco inferior
+  drawBg(ctx, sc, preview) {
+    const g = this.geo, st = this.state;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    ctx.setTransform(sc, 0, 0, sc, 0, 0);
+    if (this.plainStage) return;
+    const hasCanvas = g.SW !== g.content.w || g.SH !== g.content.h;
+    if (hasCanvas) {
+      if (st.canvas.bg === 'color') { ctx.fillStyle = st.canvas.color; ctx.fillRect(0, 0, g.SW, g.SH); }
+      else if (st.canvas.bg === 'blur' || st.canvas.bg === 'image') {
+        const im = st.canvas.bg === 'image' && st.canvas.image ? st.canvas.image : this.blurBg(preview);
+        const iw = im.width, ih = im.height, s = Math.max(g.SW / iw, g.SH / ih);
+        ctx.drawImage(im, (g.SW - iw * s) / 2, (g.SH - ih * s) / 2, iw * s, ih * s);
+      }
+    }
+    const f = st.frame, c = g.content;
+    if (f.id === 'border' || f.id === 'polaroid') { ctx.fillStyle = f.color; ctx.fillRect(c.x, c.y, c.w, c.h); }
+    if (f.id === 'film') {
+      ctx.fillStyle = '#111'; ctx.fillRect(c.x, c.y, c.w, c.h);
+      const hh = (g.img.y - c.y), n = Math.max(6, Math.round(c.w / (hh * 0.9)));
+      ctx.fillStyle = '#f2f2f2';
+      for (let i = 0; i < n; i++) {
+        const x = c.x + (i + 0.5) * (c.w / n) - hh * 0.18;
+        for (const y of [c.y + hh * 0.3, c.y + c.h - hh * 0.7]) roundRect(ctx, x, y, hh * 0.36, hh * 0.4, hh * 0.06);
+      }
+    }
+    if (f.id === 'shadow') {
+      ctx.save(); ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = Math.min(g.img.w, g.img.h) * 0.05; ctx.shadowOffsetY = Math.min(g.img.w, g.img.h) * 0.015;
+      ctx.fillStyle = '#000'; ctx.fillRect(g.img.x, g.img.y, g.img.w, g.img.h); ctx.restore();
+    }
+  }
+  drawFrameTop(ctx) {
+    const f = this.state.frame, g = this.geo;
+    if (f.id === 'rounded') {
+      const c = g.content, i = g.img, r = Math.min(i.w, i.h) * 0.06;
+      ctx.save(); ctx.fillStyle = f.color; ctx.beginPath();
+      ctx.rect(c.x, c.y, c.w, c.h);
+      pathRound(ctx, i.x, i.y, i.w, i.h, r);
+      ctx.fill('evenodd'); ctx.restore();
+    }
+  }
+  blurBg(preview) {
+    const key = this.srcVersion + (preview ? 'p' : 'f');
+    if (this._blurKey === key) return this._blur;
+    const small = scaledCanvas(this.basePrev, 512);
+    this._blur = sharedRenderer().filterCanvas(small, 'gauss', 14);
+    this._blurKey = key;
+    return this._blur;
+  }
+
+  // ---------------- herramientas
+  openTool(id) {
+    const t = this.tools.find((x) => x.id === id);
+    if (!t) return toast('Próximamente');
+    if (this.tool) this.closeTool(false);
+    this.ov.select(null);
+    this.tool = t;
+    this.toolSnap = cloneState(this.state);
+    this.panel.innerHTML = '';
+    this.panelTitle.textContent = t.label;
+    this.panelHead.classList.remove('hidden');
+    this.tabsBox.classList.add('hidden');
+    try { t.open(this, this.panel); } catch (e) { console.error(e); toast('Error: ' + e.message); }
+    this.layout();
+  }
+  async closeTool(apply) {
+    const t = this.tool; if (!t) return;
+    if (this._closing) return; this._closing = true;
+    try {
+      if (apply && t.apply) await t.apply(this);
+      if (!apply) { if (t.cancel) t.cancel(this); this.state = this.toolSnap; }
+      if (t.close) t.close(this);
+      if (apply && t.history !== false) this.commit(t.label);
+    } catch (e) { console.error(e); toast('Error: ' + e.message, 4000); }
+    this._closing = false;
+    this.tool = null; this.toolSrc = null; this.toolDims = null; this.disp = null; this.pointerTool = null; this.plainStage = false; this.hideOverlays = false;
+    this.panel.innerHTML = '';
+    this.panelHead.classList.add('hidden');
+    this.tabsBox.classList.remove('hidden');
+    this.layout();
+  }
+
+  // ---------------- historial
+  historyLimit() { return clamp(Math.floor(700e6 / (this.base.width * this.base.height * 4)), 4, 30); }
+  pushHistory(label) {
+    this.history = this.history.slice(0, this.hIndex + 1);
+    this.history.push({ label, base: this.base, basePrev: this.basePrev, state: cloneState(this.state) });
+    const lim = this.historyLimit();
+    while (this.history.length > lim) this.history.shift();
+    this.hIndex = this.history.length - 1;
+    this.updateHistBtns();
+  }
+  commit(label) { this.pushHistory(label); this.requestRender(); }
+  restore(i) {
+    const e = this.history[i];
+    this.hIndex = i;
+    const baseChanged = e.base !== this.base;
+    this.base = e.base; this.basePrev = e.basePrev; this.state = cloneState(e.state);
+    if (baseChanged) { this.srcVersion++; this.faces = null; this.segCache = null; }
+    this.ov.select(null);
+    this.updateHistBtns();
+    this.layout();
+  }
+  undo() { if (this.tool) return; if (this.hIndex > 0) this.restore(this.hIndex - 1); }
+  redo() { if (this.tool) return; if (this.hIndex < this.history.length - 1) this.restore(this.hIndex + 1); }
+  updateHistBtns() { this.btnUndo.disabled = this.hIndex <= 0; this.btnRedo.disabled = this.hIndex >= this.history.length - 1; }
+
+  // ---------------- caras / segmentación (con caché por versión)
+  async getFaces() {
+    if (this.faces) return this.faces;
+    const b = busy('Detectando caras… (la primera vez descarga el modelo)');
+    try {
+      const { detectFaces } = await import('../core/ai.js');
+      this.faces = await detectFaces(this.base);
+    } finally { b.close(); }
+    if (!this.faces.length) toast('No se detectó ninguna cara');
+    return this.faces;
+  }
+  async getSegmentation() {
+    if (this.segCache) return this.segCache;
+    const b = busy('Analizando la foto con IA…');
+    try {
+      const { segmentPerson } = await import('../core/ai.js');
+      this.segCache = await segmentPerson(this.base);
+    } finally { b.close(); }
+    return this.segCache;
+  }
+
+  // ---------------- render a resolución completa
+  /** imagen ajustada a resolución completa (canvas) */
+  renderAdjustedFull(state = this.state, base = this.base) {
+    const adj = this.effectiveAdj(state);
+    const lutOn = !curvesIdentity(state.curves);
+    const eff = state.effect.id ? state.effect : null;
+    if (isAdjIdentity(adj) && !lutOn && !eff) return base;
+    const mips = !!((eff && EFFECTS_NEED_MIPS.has(eff.id)) || adj.clarity || adj.glow);
+    return renderFull(base, { adj, lut: lutOn, lutData: lutOn ? curvesLUT(state.curves) : null, effect: eff, mips });
+  }
+  /** Composición final del escenario a escala 1:1 con la imagen */
+  composeFull(state = this.state, base = this.base) {
+    const geo = this.computeGeo(base.width, base.height);
+    const saved = { geo: this.geo, state: this.state };
+    this.geo = geo; this.state = state;
+    try {
+      const img = this.renderAdjustedFull(state, base);
+      const plainNoExtras = geo.SW === base.width && geo.SH === base.height && state.frame.id === 'none' && !state.overlays.length;
+      if (plainNoExtras) return img;
+      const out = canvas(geo.SW, geo.SH);
+      const ctx = out.getContext('2d');
+      this.drawBg(ctx, 1, false);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(img, geo.img.x, geo.img.y);
+      this.drawFrameTop(ctx);
+      for (const o of state.overlays) drawObj(ctx, o, geo.SW, geo.SH);
+      return out;
+    } finally { this.geo = saved.geo; this.state = saved.state; }
+  }
+  isUntouched() {
+    return this.base === this.orig && JSON.stringify({ ...this.state, overlays: this.state.overlays.length }) === JSON.stringify({ ...defaultState(), overlays: 0 });
+  }
+
+  async exportDialog() {
+    if (!this.base) return;
+    if (this.tool) await this.closeTool(true);
+    const untouched = this.isUntouched();
+    const hasAlpha = this.state.overlays.length >= 0 && (this.base !== this.orig || /png|webp/.test(this.origType));
+    const opts = [];
+    if (untouched) opts.push({ id: 'orig', label: 'Archivo original', desc: 'Sin cambios: se guarda el archivo tal cual, bit a bit', icon: 'download' });
+    opts.push({ id: 'png', label: 'PNG · sin pérdida', desc: 'Recomendado: 0% de pérdida de calidad, resolución completa', icon: 'download' });
+    opts.push({ id: 'jpg', label: 'JPEG · calidad máxima (100%)', desc: 'Archivo más pequeño; compresión mínima, casi imperceptible', icon: 'download' });
+    opts.push({ id: 'webp', label: 'WebP · calidad máxima', desc: 'Moderno y ligero', icon: 'download' });
+    void hasAlpha;
+    const fmt = await choose('Exportar foto', opts);
+    if (!fmt) return;
+    const b = busy('Generando imagen a resolución completa…');
+    try {
+      const name = (this.file?.name || 'foto').replace(/\.[^.]+$/, '');
+      if (fmt === 'orig') { await saveBlob(this.file, this.file.name); return; }
+      await new Promise((r) => setTimeout(r, 30));
+      const out = this.composeFull();
+      const type = fmt === 'png' ? 'image/png' : fmt === 'jpg' ? 'image/jpeg' : 'image/webp';
+      let src = out;
+      if (fmt === 'jpg') { src = canvas(out.width, out.height); const x = src.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, src.width, src.height); x.drawImage(out, 0, 0); }
+      const blob = await canvasToBlob(src, type, 1);
+      b.close();
+      await saveBlob(blob, `${name}-editada.${fmt === 'jpg' ? 'jpg' : fmt}`);
+      toast(`Exportada: ${out.width}×${out.height} px · ${(blob.size / 1e6).toFixed(1)} MB`, 3500);
+    } catch (e) { console.error(e); toast('Error al exportar: ' + e.message, 5000); }
+    finally { b.close(); }
+  }
+
+  async exit() {
+    if (this.history.length > 1) {
+      const r = await choose('¿Salir del editor?', [{ id: 'exit', label: 'Salir sin guardar', desc: 'Se perderán los cambios' }, { id: 'stay', label: 'Seguir editando' }]);
+      if (r !== 'exit') return;
+    }
+    this._ro.disconnect();
+    this.onExit && this.onExit();
+  }
+}
+
+export function roundRect(ctx, x, y, w, hh, r) { ctx.beginPath(); pathRound(ctx, x, y, w, hh, r); ctx.fill(); }
+export function pathRound(ctx, x, y, w, hh, r) {
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + hh, r); ctx.arcTo(x + w, y + hh, x, y + hh, r);
+  ctx.arcTo(x, y + hh, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+export { $, modal };

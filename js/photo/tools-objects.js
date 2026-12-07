@@ -1,0 +1,337 @@
+// Texto, Stickers, Dibujar, Remover (normal / mágico), Recorte de fondo, Expandir y módulos IA en la nube.
+import { h, slider, chips, swatches, toast, busy, canvas, clamp, soonBox, promptText, pickFiles, loadImageFile, scaledCanvas, SWATCHES } from '../core/ui.js';
+import { newText, newSticker, newImage, newDrawing, STICKERS, FONTS } from '../core/overlay.js';
+
+// ======================= Texto
+export const TEXT_STYLES = [
+  { name: 'Básico', s: { font: 'sans', color: '#ffffff', stroke: 0, bg: null, shadow: 0.4, bold: true, italic: false } },
+  { name: 'Subtítulo', s: { font: 'sans', color: '#ffffff', stroke: 0, bg: 'rgba(0,0,0,0.6)', shadow: 0, bold: true } },
+  { name: 'Etiqueta', s: { font: 'rounded', color: '#111111', stroke: 0, bg: '#ffffff', shadow: 0, bold: true } },
+  { name: 'Póster', s: { font: 'impact', color: '#ffffff', stroke: 0.5, strokeColor: '#000000', bg: null, shadow: 0, bold: false } },
+  { name: 'Neón', s: { font: 'rounded', color: '#ffe6f2', stroke: 0, bg: null, shadow: 1, bold: true, glow: true } },
+  { name: 'Elegante', s: { font: 'serif', color: '#ffffff', stroke: 0, bg: null, shadow: 0.5, bold: false, italic: true } },
+  { name: 'Manuscrita', s: { font: 'script', color: '#ffffff', stroke: 0, bg: null, shadow: 0.6, bold: false } },
+  { name: 'Retro', s: { font: 'marker', color: '#ffb020', stroke: 0.35, strokeColor: '#3a1c00', bg: null, shadow: 0.3, bold: true } },
+  { name: 'Máquina', s: { font: 'mono', color: '#f5f5f5', stroke: 0, bg: 'rgba(0,0,0,0.75)', shadow: 0, bold: false } },
+  { name: 'Amarillo', s: { font: 'sans', color: '#ffd60a', stroke: 0.4, strokeColor: '#000000', bg: null, shadow: 0, bold: true } },
+];
+
+/** Panel de estilo para un texto (compartido con el editor de video) */
+export function textStylePanel(o, onChange, extra) {
+  const box = h('div');
+  let tab = 'style';
+  const body = h('div');
+  const render = () => {
+    body.innerHTML = '';
+    if (tab === 'style') {
+      const tiles = h('div', { class: 'hscroll' });
+      for (const st of TEXT_STYLES) tiles.append(h('button', { class: 'chip', onclick: () => { Object.assign(o, st.s); onChange(); } }, st.name));
+      body.append(tiles);
+    }
+    if (tab === 'font') {
+      const f = h('div', { class: 'hscroll' });
+      for (const [k, v] of Object.entries(FONTS)) f.append(h('button', { class: 'chip' + (o.font === k ? ' on' : ''), style: { fontFamily: v.css }, onclick: () => { o.font = k; onChange(); render(); } }, v.label));
+      body.append(f, h('div', { class: 'row' },
+        h('button', { class: 'chip' + (o.bold ? ' on' : ''), onclick: () => { o.bold = !o.bold; onChange(); render(); } }, 'Negrita'),
+        h('button', { class: 'chip' + (o.italic ? ' on' : ''), onclick: () => { o.italic = !o.italic; onChange(); render(); } }, 'Cursiva'),
+        ...['left', 'center', 'right'].map((a) => h('button', { class: 'chip' + ((o.align || 'center') === a ? ' on' : ''), onclick: () => { o.align = a; onChange(); render(); } }, { left: '⟸', center: '≡', right: '⟹' }[a]))),
+      slider({ label: 'Espaciado', min: -10, max: 50, value: Math.round((o.spacing || 0) * 100), def: 0, onInput: (v) => { o.spacing = v / 100; onChange(); } }));
+    }
+    if (tab === 'color') body.append(swatches(SWATCHES, o.color, (c) => { o.color = c || '#fff'; onChange(); }), slider({ label: 'Opacidad', min: 5, max: 100, value: Math.round((o.opacity ?? 1) * 100), def: 100, onInput: (v) => { o.opacity = v / 100; onChange(); } }));
+    if (tab === 'stroke') body.append(swatches(SWATCHES, o.strokeColor, (c) => { o.strokeColor = c || '#000'; if (!o.stroke) o.stroke = 0.3; onChange(); }), slider({ label: 'Grosor', min: 0, max: 100, value: Math.round((o.stroke || 0) * 100), def: 0, onInput: (v) => { o.stroke = v / 100; onChange(); } }));
+    if (tab === 'bg') body.append(swatches(SWATCHES.map((c) => c), o.bg, (c) => { o.bg = c; onChange(); }, { allowNone: true }));
+    if (tab === 'shadow') body.append(slider({ label: 'Sombra', min: 0, max: 100, value: Math.round((o.shadow || 0) * 100), def: 40, onInput: (v) => { o.shadow = v / 100; onChange(); } }));
+    if (tab === 'anim' && extra) body.append(extra());
+  };
+  const tabs = [{ id: 'style', label: 'Plantillas' }, { id: 'font', label: 'Fuente' }, { id: 'color', label: 'Color' }, { id: 'stroke', label: 'Borde' }, { id: 'bg', label: 'Fondo' }, { id: 'shadow', label: 'Sombra' }];
+  if (extra) tabs.push({ id: 'anim', label: 'Animación' });
+  box.append(chips(tabs, tab, (t) => { tab = t; render(); }), body);
+  render();
+  return box;
+}
+
+const textTool = {
+  id: 'text', label: 'Texto', icon: 'text',
+  async open(ed, panel) {
+    const body = h('div');
+    const render = (o) => {
+      body.innerHTML = '';
+      if (!o || o.type !== 'text') { body.append(h('div', { class: 'hint' }, 'Toca un texto para editar su estilo. Doble toque o ✎ para cambiar el texto.')); return; }
+      body.append(textStylePanel(o, () => ed.requestRender()));
+    };
+    ed.onOverlaySelect = render;
+    ed.editOverlay = async (o) => { const t = await promptText('Editar texto', o.text); if (t != null && t.trim()) { o.text = t; ed.requestRender(); } };
+    panel.append(h('button', { class: 'btn pri', style: { width: '100%', marginBottom: '8px' }, onclick: async () => {
+      const t = await promptText('Escribe tu texto', '', { placeholder: 'Tu texto aquí' });
+      if (!t || !t.trim()) return;
+      const o = newText({ text: t });
+      ed.state.overlays.push(o); ed.ov.select(o); ed.requestRender();
+    } }, '＋ Añadir texto'), body);
+    render(ed.ov.sel);
+    if (!ed.state.overlays.some((o) => o.type === 'text')) panel.querySelector('.btn.pri').click();
+  },
+  close(ed) { ed.onOverlaySelect = null; },
+};
+
+// ======================= Stickers
+const stickersTool = {
+  id: 'stickers', label: 'Stickers', icon: 'sticker',
+  open(ed, panel) {
+    let cat = Object.keys(STICKERS)[0];
+    const grid = h('div', { class: 'grid-tiles' });
+    const render = () => { grid.innerHTML = ''; for (const e of STICKERS[cat]) grid.append(h('button', { onclick: () => { const o = newSticker(e); ed.state.overlays.push(o); ed.ov.select(o); ed.requestRender(); } }, e)); };
+    const sel = h('div');
+    const renderSel = (o) => {
+      sel.innerHTML = '';
+      if (o && (o.type === 'sticker' || o.type === 'image')) sel.append(slider({ label: 'Opacidad', min: 5, max: 100, value: Math.round((o.opacity ?? 1) * 100), def: 100, onInput: (v) => { o.opacity = v / 100; ed.requestRender(); } }),
+        o.type === 'image' ? h('button', { class: 'btn sm', onclick: () => { o.flip = !o.flip; ed.requestRender(); } }, '⇋ Voltear') : '');
+    };
+    ed.onOverlaySelect = renderSel;
+    panel.append(h('div', { class: 'row', style: { marginBottom: '6px' } },
+      h('button', { class: 'btn sm', onclick: () => addCutoutSticker(ed) }, '✂️ Recorte propio (IA)'),
+      h('button', { class: 'btn sm', onclick: async () => { const [f] = await pickFiles({ accept: 'image/*' }); if (!f) return; const img = await loadImageFile(f); const o = newImage(img); ed.state.overlays.push(o); ed.ov.select(o); ed.requestRender(); } }, '🖼 Imagen / GIF')),
+    chips(Object.keys(STICKERS), cat, (c) => { cat = c; render(); }), grid, sel);
+    render();
+  },
+  close(ed) { ed.onOverlaySelect = null; },
+};
+export async function cutoutFromFile(file) {
+  const img = await loadImageFile(file);
+  const c = canvas(img.width, img.height); c.getContext('2d').drawImage(img, 0, 0);
+  const { segmentPerson, maskToCanvas } = await import('../core/ai.js');
+  const seg = await segmentPerson(c);
+  const m = maskToCanvas({ w: seg.w, h: seg.h, data: seg.person }, c.width, c.height, { threshold: 0.5, soft: 0.12 });
+  const x = c.getContext('2d'); x.globalCompositeOperation = 'destination-in'; x.drawImage(m, 0, 0);
+  return trimAlpha(c);
+}
+async function addCutoutSticker(ed) {
+  const [f] = await pickFiles({ accept: 'image/*' }); if (!f) return;
+  const b = busy('Recortando con IA…');
+  try { const c = await cutoutFromFile(f); const o = newImage(c, { scale: 0.5 }); ed.state.overlays.push(o); ed.ov.select(o); ed.requestRender(); }
+  catch (e) { toast('No se pudo recortar: ' + e.message); } finally { b.close(); }
+}
+function trimAlpha(c) {
+  const s = scaledCanvas(c, 512), d = s.getContext('2d').getImageData(0, 0, s.width, s.height).data;
+  let x0 = s.width, y0 = s.height, x1 = 0, y1 = 0;
+  for (let y = 0; y < s.height; y++) for (let x = 0; x < s.width; x++) if (d[(y * s.width + x) * 4 + 3] > 10) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  if (x1 <= x0) return c;
+  const k = c.width / s.width, X = Math.max(0, Math.floor(x0 * k) - 2), Y = Math.max(0, Math.floor(y0 * k) - 2);
+  const W = Math.min(c.width - X, Math.ceil((x1 - x0 + 1) * k) + 4), H = Math.min(c.height - Y, Math.ceil((y1 - y0 + 1) * k) + 4);
+  const o = canvas(W, H); o.getContext('2d').drawImage(c, X, Y, W, H, 0, 0, W, H); return o;
+}
+
+// ======================= Dibujar
+const drawTool = {
+  id: 'draw', label: 'Dibujar', icon: 'brush',
+  open(ed, panel) {
+    this.color = '#ff3d77'; this.size = 8; this.mode = 'pen'; this.op = 1;
+    let d = ed.state.overlays.find((o) => o.type === 'drawing');
+    if (!d) { d = newDrawing(); ed.state.overlays.push(d); }
+    this.d = d;
+    panel.append(chips([{ id: 'pen', label: '✏️ Lápiz' }, { id: 'marker', label: '🖍 Marcador' }, { id: 'neon', label: '✨ Neón' }, { id: 'erase', label: '⌫ Borrador' }], 'pen', (m) => { this.mode = m; }),
+      swatches(SWATCHES, this.color, (c) => { this.color = c || '#fff'; }),
+      slider({ label: 'Grosor', min: 1, max: 80, value: this.size, def: 8, onInput: (v) => { this.size = v; ed.requestRender(); } }),
+      slider({ label: 'Opacidad', min: 5, max: 100, value: 100, def: 100, onInput: (v) => { this.op = v / 100; } }),
+      h('button', { class: 'btn sm', onclick: () => { d.paths.pop(); ed.requestRender(); } }, '↶ Deshacer trazo'));
+    const self = this; let cur = null;
+    ed.pointerTool = {
+      down(p) { const M = Math.min(ed.geo.SW, ed.geo.SH); cur = { color: self.color, size: (self.size * p.uiScale) / M, opacity: self.op, mode: self.mode, pts: [[p.sx / ed.geo.SW, p.sy / ed.geo.SH]] }; d.paths.push(cur); },
+      move(p) { if (cur) cur.pts.push([p.sx / ed.geo.SW, p.sy / ed.geo.SH]); },
+      up() { cur = null; },
+      cancel() { if (cur) { d.paths.pop(); cur = null; } },
+    };
+  },
+  drawUI(ed, ctx, ui) { const p = ed.hover; if (!p) return; ctx.save(); ctx.strokeStyle = '#fff'; ctx.lineWidth = ui; ctx.beginPath(); ctx.arc(p.sx, p.sy, (this.size * ui) / 2, 0, Math.PI * 2); ctx.stroke(); ctx.restore(); },
+  close(ed) { if (this.d && !this.d.paths.length) ed.state.overlays = ed.state.overlays.filter((o) => o !== this.d); },
+};
+
+// ======================= Remover (normal / mágico)
+function paintMask(x, s, W, H) {
+  x.fillStyle = '#fff'; x.strokeStyle = '#fff'; x.lineCap = 'round'; x.lineJoin = 'round';
+  x.globalCompositeOperation = s.erase ? 'destination-out' : 'source-over';
+  x.lineWidth = s.size * W;
+  x.beginPath(); s.pts.forEach((p, i) => (i ? x.lineTo(p[0] * W, p[1] * H) : x.moveTo(p[0] * W, p[1] * H)));
+  if (s.pts.length === 1) { x.arc(s.pts[0][0] * W, s.pts[0][1] * H, x.lineWidth / 2, 0, Math.PI * 2); x.fill(); } else x.stroke();
+  x.globalCompositeOperation = 'source-over';
+}
+function removeTool(id, label, magic) {
+  return {
+    id, label, icon: magic ? 'magic' : 'eraser',
+    open(ed, panel) {
+      this.size = 36; this.strokes = []; this.masks = []; this.auto = !magic;
+      this.prevMask = canvas(ed.basePrev.width, ed.basePrev.height);
+      const go = h('button', { class: 'btn pri', onclick: () => this.run(ed) }, magic ? '✨ Borrar selección' : '✨ Borrar ahora');
+      panel.append(
+        magic ? h('div', { class: 'hint' }, 'Toca el objeto o persona que quieras borrar: la IA lo seleccionará. Puedes tocar varios y completar con el pincel.') : h('div', { class: 'hint' }, 'Pinta sobre lo que quieras borrar. Se rellena con el entorno al soltar el dedo.'),
+        slider({ label: 'Pincel', min: 6, max: 160, value: this.size, def: 36, onInput: (v) => { this.size = v; ed.requestRender(); } }),
+        magic ? chips([{ id: 'tap', label: '👆 Tocar objeto' }, { id: 'brush', label: '🖌 Pincel' }, { id: 'erase', label: '⌫ Quitar de selección' }], 'tap', (m) => { this.mode = m; }) : '',
+        h('div', { class: 'row', style: { marginTop: '6px' } }, go, h('button', { class: 'btn sm', onclick: () => this.clear(ed) }, 'Limpiar')));
+      this.mode = magic ? 'tap' : 'brush';
+      const self = this; let cur = null;
+      ed.pointerTool = {
+        async down(p) {
+          if (self.mode === 'tap') return self.tap(ed, p);
+          cur = { erase: self.mode === 'erase', size: (self.size * p.uiScale) / ed.base.width, pts: [[p.nx, p.ny]] }; self.strokes.push(cur); self.redraw(ed);
+        },
+        move(p) { if (cur) { cur.pts.push([p.nx, p.ny]); self.redraw(ed); } },
+        async up() { if (!cur) return; cur = null; if (self.auto) await self.run(ed); },
+        cancel() { if (cur) { self.strokes.pop(); cur = null; self.redraw(ed); } },
+      };
+    },
+    async tap(ed, p) {
+      const b = busy('Seleccionando objeto con IA…');
+      try {
+        const { magicSelect, maskToCanvas } = await import('../core/ai.js');
+        const m = await magicSelect(ed.base, clamp(p.nx, 0, 1), clamp(p.ny, 0, 1));
+        this.masks.push(maskToCanvas(m, m.w, m.h, { threshold: 0.5, soft: 0.1 }));
+        this.redraw(ed);
+      } catch (e) { console.error(e); toast('No se pudo usar la IA: ' + e.message, 4000); } finally { b.close(); }
+    },
+    buildMask(W, H) {
+      const m = canvas(W, H), x = m.getContext('2d');
+      x.imageSmoothingQuality = 'high';
+      const dil = Math.max(2, Math.round(Math.max(W, H) * 0.004));
+      for (const mk of this.masks) for (let a = 0; a < 12; a++) { const an = (a / 12) * Math.PI * 2; x.drawImage(mk, Math.cos(an) * dil, Math.sin(an) * dil, W, H); }
+      for (const s of this.strokes) paintMask(x, s, W, H);
+      return m;
+    },
+    redraw(ed) {
+      const W = ed.basePrev.width, H = ed.basePrev.height;
+      const m = this.buildMask(W, H);
+      const c = canvas(W, H), x = c.getContext('2d');
+      x.drawImage(ed.basePrev, 0, 0);
+      const tint = canvas(W, H), t = tint.getContext('2d'); t.drawImage(m, 0, 0); t.globalCompositeOperation = 'source-in'; t.fillStyle = 'rgba(255,40,90,0.55)'; t.fillRect(0, 0, W, H);
+      x.drawImage(tint, 0, 0);
+      ed.toolSrc = c; ed.toolSrcDirty = true; ed.requestRender();
+    },
+    clear(ed) { this.strokes = []; this.masks = []; ed.toolSrc = ed.basePrev; ed.toolSrcDirty = true; ed.requestRender(); },
+    async run(ed) {
+      if (!this.strokes.length && !this.masks.length) return toast('Marca primero lo que quieres borrar');
+      const W = ed.base.width, H = ed.base.height;
+      const mask = this.buildMask(W, H);
+      const { inpaintCanvas } = await import('../core/inpaint.js');
+      const b = busy('Borrando y rellenando…');
+      try {
+        const out = await inpaintCanvas(ed.base, mask, (p) => b.set(p));
+        if (out) ed.setBase(out, { noHistory: true });
+        this.done = true;
+      } catch (e) { console.error(e); toast('Error: ' + e.message); } finally { b.close(); }
+      this.clear(ed);
+    },
+    drawUI(ed, ctx, ui) { if (this.mode === 'tap') return; const p = ed.hover; if (!p) return; ctx.save(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5 * ui; ctx.beginPath(); ctx.arc(p.sx, p.sy, (this.size * ui) / 2, 0, Math.PI * 2); ctx.stroke(); ctx.restore(); },
+  };
+}
+
+// ======================= Recorte de fondo
+const cutoutTool = {
+  id: 'cutout', label: 'Recorte de fondo', icon: 'cutout',
+  async open(ed, panel) {
+    this.bg = 'none'; this.color = '#ffffff'; this.strokes = []; this.size = 40;
+    let seg;
+    try { seg = await ed.getSegmentation(); } catch (e) { panel.append(h('div', { class: 'hint' }, 'No se pudo cargar la IA: ' + e.message)); return; }
+    if (ed.tool !== this) return;
+    const { maskToCanvas } = await import('../core/ai.js');
+    this.aiMask = maskToCanvas({ w: seg.w, h: seg.h, data: seg.person }, seg.w * 2, seg.h * 2, { threshold: 0.5, soft: 0.12 });
+    panel.append(
+      chips([{ id: 'none', label: 'Transparente' }, { id: 'color', label: 'Color' }, { id: 'blur', label: 'Desenfocado' }, { id: 'bw', label: 'Fondo B/N' }, { id: 'image', label: 'Imagen' }], 'none', async (b) => {
+        if (b === 'image') { const [f] = await pickFiles({ accept: 'image/*' }); if (!f) return; this.bgImg = await loadImageFile(f); }
+        this.bg = b; this.preview(ed);
+      }),
+      swatches(['#ffffff', '#000000', '#f2f2f2', '#ffd6e0', '#cfe8ff', '#fff4c2', '#d8f5d0', '#ff3d77', '#7a5cff'], this.color, (c) => { this.color = c || '#fff'; this.bg = 'color'; this.preview(ed); }),
+      chips([{ id: 'erase', label: '⌫ Borrar más' }, { id: 'restore', label: '🖌 Restaurar' }], 'erase', (m) => { this.mode = m; }),
+      slider({ label: 'Pincel', min: 6, max: 160, value: 40, def: 40, onInput: (v) => { this.size = v; } }),
+      h('div', { class: 'hint' }, 'Detecta personas automáticamente. Refina los bordes con los pinceles. Exporta en PNG para conservar la transparencia.'));
+    this.mode = 'erase';
+    const self = this; let cur = null;
+    ed.pointerTool = {
+      down(p) { cur = { erase: self.mode === 'erase', size: (self.size * p.uiScale) / ed.base.width, pts: [[p.nx, p.ny]] }; self.strokes.push(cur); self.preview(ed); },
+      move(p) { if (cur) { cur.pts.push([p.nx, p.ny]); self.preview(ed); } },
+      up() { cur = null; },
+    };
+    this.preview(ed);
+  },
+  build(src) {
+    const W = src.width, H = src.height;
+    const m = canvas(W, H), mx = m.getContext('2d');
+    mx.imageSmoothingQuality = 'high'; mx.drawImage(this.aiMask, 0, 0, W, H);
+    for (const s of this.strokes) { const r = { ...s, erase: s.erase }; paintMask(mx, r, W, H); }
+    const fg = canvas(W, H), f = fg.getContext('2d');
+    f.drawImage(src, 0, 0); f.globalCompositeOperation = 'destination-in'; f.drawImage(m, 0, 0);
+    if (this.bg === 'none') return fg;
+    const out = canvas(W, H), o = out.getContext('2d');
+    if (this.bg === 'color') { o.fillStyle = this.color; o.fillRect(0, 0, W, H); }
+    if (this.bg === 'blur') { const { sharedRenderer } = this.glmod; o.drawImage(sharedRenderer().filterCanvas(scaledCanvas(src, 1024), 'gauss', 12), 0, 0, W, H); }
+    if (this.bg === 'bw') { o.drawImage(src, 0, 0); o.globalCompositeOperation = 'saturation'; o.fillStyle = '#000'; o.fillRect(0, 0, W, H); o.globalCompositeOperation = 'source-over'; }
+    if (this.bg === 'image' && this.bgImg) { const s = Math.max(W / this.bgImg.width, H / this.bgImg.height); o.drawImage(this.bgImg, (W - this.bgImg.width * s) / 2, (H - this.bgImg.height * s) / 2, this.bgImg.width * s, this.bgImg.height * s); }
+    o.drawImage(fg, 0, 0);
+    return out;
+  },
+  async preview(ed) {
+    this.glmod ||= await import('../core/gl.js');
+    ed.toolSrc = this.build(ed.basePrev); ed.toolSrcDirty = true; ed.requestRender();
+  },
+  async apply(ed) {
+    if (!this.aiMask) return;
+    this.glmod ||= await import('../core/gl.js');
+    const b = busy('Recortando a resolución completa…');
+    try { await new Promise((r) => setTimeout(r, 20)); ed.setBase(this.build(ed.base), { noHistory: true }); } finally { b.close(); }
+  },
+};
+
+// ======================= Expandir (relleno de bordes)
+const expandTool = {
+  id: 'expand', label: 'Expandir', icon: 'expand',
+  open(ed, panel) {
+    this.pad = { l: 0.15, r: 0.15, t: 0.15, b: 0.15 };
+    const upd = () => this.preview(ed);
+    panel.append(
+      chips([{ id: 'all', label: 'Todo +15%' }, { id: '1:1', label: '1:1' }, { id: '4:5', label: '4:5' }, { id: '9:16', label: '9:16' }, { id: '16:9', label: '16:9' }], 'all', (a) => {
+        const W = ed.base.width, H = ed.base.height;
+        if (a === 'all') this.pad = { l: 0.15, r: 0.15, t: 0.15, b: 0.15 };
+        else { const [x, y] = a.split(':').map(Number), A = x / y; this.pad = { l: 0, r: 0, t: 0, b: 0 }; if (W / H > A) { const nh = W / A; this.pad.t = this.pad.b = (nh - H) / 2 / H; } else { const nw = H * A; this.pad.l = this.pad.r = (nw - W) / 2 / W; } }
+        upd();
+      }),
+      slider({ label: 'Ampliar', min: 0, max: 60, value: 15, def: 15, fmt: (v) => v + '%', onInput: (v) => { const k = v / 100; this.pad = { l: k, r: k, t: k, b: k }; upd(); } }),
+      h('div', { class: 'hint' }, 'Amplía la foto y rellena los bordes nuevos con el contenido de la imagen. Tus píxeles originales no se modifican.'),
+      soonBox('Expansión generativa (IA que inventa contenido nuevo) próximamente; hoy el relleno se basa en la propia foto.'));
+    upd();
+  },
+  dims(W, H) { const p = this.pad; const l = Math.round(W * p.l), r = Math.round(W * p.r), t = Math.round(H * p.t), b = Math.round(H * p.b); return { l, r, t, b, W: W + l + r, H: H + t + b }; },
+  preview(ed) {
+    const d = this.dims(ed.basePrev.width, ed.basePrev.height);
+    const c = canvas(d.W, d.H), x = c.getContext('2d');
+    x.fillStyle = '#444'; x.fillRect(0, 0, d.W, d.H); x.drawImage(ed.basePrev, d.l, d.t);
+    ed.toolSrc = c; ed.toolSrcDirty = true; const D = this.dims(ed.base.width, ed.base.height); ed.toolDims = [D.W, D.H]; ed.layout();
+  },
+  async apply(ed) {
+    const W = ed.base.width, H = ed.base.height, d = this.dims(W, H);
+    if (d.W === W && d.H === H) return;
+    const b = busy('Generando bordes…');
+    try {
+      // trabajo a resolución reducida para el relleno; los píxeles originales se copian intactos
+      const k = Math.min(1, 1400 / Math.max(d.W, d.H));
+      const sw = Math.round(d.W * k), sh = Math.round(d.H * k);
+      const small = canvas(sw, sh), sx = small.getContext('2d');
+      sx.imageSmoothingQuality = 'high'; sx.drawImage(ed.base, d.l * k, d.t * k, W * k, H * k);
+      const mask = canvas(sw, sh), mx = mask.getContext('2d');
+      mx.fillStyle = '#fff'; mx.fillRect(0, 0, sw, sh); mx.clearRect(Math.ceil(d.l * k) + 1, Math.ceil(d.t * k) + 1, Math.floor(W * k) - 2, Math.floor(H * k) - 2);
+      const { inpaintCanvas } = await import('../core/inpaint.js');
+      const filled = await inpaintCanvas(small, mask, (p) => b.set(p));
+      const out = canvas(d.W, d.H), o = out.getContext('2d');
+      o.imageSmoothingQuality = 'high'; o.drawImage(filled || small, 0, 0, d.W, d.H);
+      o.drawImage(ed.base, d.l, d.t);
+      ed.setBase(out, { noHistory: true });
+    } finally { b.close(); }
+  },
+};
+
+const soon = (id, label, ic, text) => ({ id, label, icon: ic, history: false, open(ed, panel) { panel.append(soonBox(text)); } });
+
+export const objectTools = [
+  textTool, stickersTool, drawTool,
+  removeTool('remove', 'Remover', false), removeTool('magicremove', 'Remover mágico', true),
+  cutoutTool, expandTool,
+  soon('aiedit', 'Editor IA con referencia', 'ai', 'Editor IA con imagen de referencia: requiere un modelo generativo en la nube (p. ej. una API de edición de imágenes). El módulo está reservado para conectarlo; la app no envía tus fotos a ningún sitio hasta que lo actives.'),
+  soon('art', 'Arte IA', 'palette', 'Arte IA (convertir la foto en ilustración, anime, óleo…) llegará con el módulo de IA en la nube.'),
+  soon('avatar', 'Avatares', 'avatar', 'Avatares IA llegará con el módulo de IA en la nube.'),
+];
