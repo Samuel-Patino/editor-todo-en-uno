@@ -59,6 +59,7 @@ export class VideoEditor {
     this.stage = h('div', { class: 'stage' }, this.glC, this.ovC);
     this.prevWrap = h('div', { class: 'v-preview' }, this.stage);
     this.gl = new GLRenderer(this.glC);
+    this.gl.onRestore = () => { if (this.project.bg) this.project.bg.tex = null; this.requestRender(); };
     this.timeLabel = h('span');
     this.playBtn = h('button', { class: 'tb-btn', onclick: () => this.togglePlay() }, icon('play'));
     this.root.append(this.prevWrap, h('div', { class: 'v-controls' }, this.timeLabel, h('div', { class: 'grow' }), this.playBtn, h('div', { class: 'grow' }),
@@ -69,9 +70,9 @@ export class VideoEditor {
     this.root.append(this.tlWrap);
     this.panel = h('div', { class: 'panel' });
     this.panelTitle = h('div', { class: 'title' });
-    this.panelHead = h('div', { class: 'panel-head hidden' }, h('div', { style: { width: '40px' } }), this.panelTitle, h('button', { class: 'tb-btn', onclick: () => this.closePanel() }, icon('check')));
+    this.panelHead = h('div', { class: 'toolbar hidden' }, h('div', { style: { width: '40px' } }), this.panelTitle, h('button', { class: 'tb-btn', onclick: () => this.closePanel() }, icon('check')));
     this.tabsBox = h('div');
-    this.root.append(h('div', { class: 'bottom' }, this.panelHead, this.panel, this.tabsBox));
+    this.root.append(h('div', { class: 'bottom' }, this.panel, this.panelHead, this.tabsBox));
     this.tl.addEventListener('scroll', () => {
       if (this._autoScroll) { this._autoScroll = false; return; }
       if (this.playing) this.pause();
@@ -190,6 +191,12 @@ export class VideoEditor {
   requestRender() { if (this._raf) return; this._raf = requestAnimationFrame(() => { this._raf = 0; this.render(); }); }
   render() {
     if (!this.W) return;
+    if (this.gl.isLost()) {
+      // iOS descartó el contexto gráfico: crear uno nuevo
+      const c = h('canvas'); c.style.cssText = this.glC.style.cssText;
+      this.glC.replaceWith(c); this.glC = c; this.gl = new GLRenderer(c); this.gl.resize(this.W, this.H);
+      if (this.project.bg) this.project.bg.tex = null;
+    }
     const lay = layout(this.project);
     this.lay = lay;
     const items = activeLayers(this.project, this.t, lay);

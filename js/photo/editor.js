@@ -1,7 +1,9 @@
 // Editor de foto — núcleo: escenario, render no destructivo, historial, exportación sin pérdida.
 import { h, $, toast, busy, canvas, cloneCanvas, scaledCanvas, canvasToBlob, saveBlob, loadImageFile, canvasFits, tabsBar, clamp, choose, modal } from '../core/ui.js';
 import { icon } from '../core/icons.js';
-import { GLRenderer, defaultAdj, addAdj, isAdjIdentity, curvesLUT, curvesIdentity, defaultCurves, renderFull, EFFECTS_NEED_MIPS, sharedRenderer } from '../core/gl.js';
+import { GLRenderer, defaultAdj, addAdj, isAdjIdentity, curvesLUT, curvesIdentity, defaultCurves, renderFull, EFFECTS_NEED_MIPS, sharedRenderer, IS_IOS, releaseCanvas } from '../core/gl.js';
+import { Snap, PIXEL_BUDGET } from './snap.js';
+import { saveSession, clearSession, serializeState, deserializeState } from '../core/session.js';
 import { getFilter, aspectValue } from '../core/presets.js';
 import { OverlayController, drawObj } from '../core/overlay.js';
 import { basicTools } from './tools-basic.js';
@@ -60,7 +62,8 @@ export class PhotoEditor {
     const endCmp = () => { if (this.comparing) { this.comparing = false; this.requestRender(); } };
     cmp.addEventListener('pointerdown', startCmp); cmp.addEventListener('pointerup', endCmp); cmp.addEventListener('pointerleave', endCmp);
     const exp = h('button', { class: 'btn-export', onclick: () => this.exportDialog() }, 'Exportar');
-    this.topbar = h('div', { class: 'topbar' }, back, h('div', { class: 'grow' }), this.btnUndo, this.btnRedo, cmp, exp);
+    const center = h('button', { class: 'tb-btn', title: 'Centrar / recuperar imagen', onclick: () => this.recover(true) }, icon('center'));
+    this.topbar = h('div', { class: 'topbar' }, back, h('div', { class: 'grow' }), center, this.btnUndo, this.btnRedo, cmp, exp);
 
     this.bgC = h('canvas', { class: 'bg' });
     this.glC = h('canvas', { class: 'gl' });
@@ -69,14 +72,17 @@ export class PhotoEditor {
     this.cmpLabel = h('div', { class: 'compare-label hidden' }, 'Original');
     this.wrap = h('div', { class: 'stage-wrap checker' }, this.stage, this.cmpLabel);
     this.gl = new GLRenderer(this.glC);
+    this.gl.onRestore = () => { this._texKey = null; this.requestRender(); };
+    this._vis = () => { if (document.visibilityState === 'visible') setTimeout(() => this.recover(false), 300); };
+    document.addEventListener('visibilitychange', this._vis);
 
     this.panelTitle = h('div', { class: 'title' });
-    this.panelHead = h('div', { class: 'panel-head hidden' },
+    this.panelHead = h('div', { class: 'toolbar hidden' },
       h('button', { class: 'tb-btn', onclick: () => this.closeTool(false) }, icon('close')), this.panelTitle,
       h('button', { class: 'tb-btn', onclick: () => this.closeTool(true) }, icon('check')));
     this.panel = h('div', { class: 'panel' });
     this.tabsBox = h('div');
-    this.bottom = h('div', { class: 'bottom' }, this.panelHead, this.panel, this.tabsBox);
+    this.bottom = h('div', { class: 'bottom' }, this.panel, this.panelHead, this.tabsBox);
     this.root.append(this.topbar, this.wrap, this.bottom);
     this.showMainTabs();
 
@@ -91,19 +97,10 @@ export class PhotoEditor {
 
   mainTabs() {
     return [
-      { id: 'auto', label: 'Retoque IA', icon: 'sparkle' },
-      { id: 'templates', label: 'Plantillas', icon: 'template' },
-      { id: 'g:beauty', label: 'Retoques', icon: 'face' },
-      { id: 'filters', label: 'Filtros', icon: 'filter' },
-      { id: 'g:adjust', label: 'Ajustes', icon: 'adjust' },
-      { id: 'g:remove', label: 'Remover', icon: 'eraser' },
-      { id: 'effects', label: 'Efectos', icon: 'effects' },
-      { id: 'draw', label: 'Dibujar', icon: 'brush' },
-      { id: 'text', label: 'Texto', icon: 'text' },
-      { id: 'stickers', label: 'Stickers', icon: 'sticker' },
-      { id: 'g:ai', label: 'Herramientas IA', icon: 'ai' },
-      { id: 'frames', label: 'Marcos', icon: 'frame' },
-      { id: 'canvas', label: 'Lienzo', icon: 'canvas' },
+      { id: 'auto', label: 'Retoque IA' }, { id: 'templates', label: 'Plantillas' }, { id: 'g:beauty', label: 'Retoques' },
+      { id: 'filters', label: 'Filtros' }, { id: 'g:adjust', label: 'Ajustes' }, { id: 'g:remove', label: 'Remover' },
+      { id: 'effects', label: 'Efectos' }, { id: 'g:create', label: 'Texto y más' }, { id: 'g:ai', label: 'IA' },
+      { id: 'g:layout', label: 'Marcos y lienzo' },
     ];
   }
   groups() {
@@ -121,6 +118,8 @@ export class PhotoEditor {
         { id: 'enhance', label: 'Mejorar calidad', icon: 'enhance' }, { id: 'enhanceface', label: 'Mejorar cara', icon: 'face' }, { id: 'flash', label: 'Flash', icon: 'flash' },
         { id: 'deshine', label: 'Quitar brillo', icon: 'skin' }, { id: 'hsl', label: 'HSL', icon: 'palette' }, { id: 'curves', label: 'Curvas', icon: 'reshape' },
       ],
+      create: [{ id: 'text', label: 'Texto', icon: 'text' }, { id: 'stickers', label: 'Stickers', icon: 'sticker' }, { id: 'draw', label: 'Dibujar', icon: 'brush' }],
+      layout: [{ id: 'frames', label: 'Marcos', icon: 'frame' }, { id: 'canvas', label: 'Lienzo', icon: 'canvas' }, { id: 'crop', label: 'Recortar', icon: 'crop' }],
       remove: [{ id: 'remove', label: 'Normal', icon: 'eraser' }, { id: 'magicremove', label: 'Mágico', icon: 'magic' }, { id: 'mosaic', label: 'Mosaico', icon: 'mosaic' }],
       ai: [
         { id: 'cutout', label: 'Recorte de fondo', icon: 'cutout' }, { id: 'expand', label: 'Expandir', icon: 'expand' }, { id: 'aiedit', label: 'Editor IA', icon: 'ai', soon: true },
@@ -128,20 +127,22 @@ export class PhotoEditor {
       ],
     };
   }
-  showMainTabs() {
+  /** Barra inferior: fila de herramientas (iconos) del grupo activo + pestañas de texto */
+  showMainTabs(group = this.currentGroup || 'beauty') {
+    this.currentGroup = group;
     this.tabsBox.innerHTML = '';
-    const bar = tabsBar(this.mainTabs(), (id) => {
-      if (id.startsWith('g:')) this.showGroup(id.slice(2)); else this.openTool(id);
-    });
-    this.tabsBox.append(bar);
+    const sub = h('div', { class: 'tabs subtools' });
+    for (const it of this.groups()[group]) sub.append(h('button', { class: 'tab', onclick: () => this.openTool(it.id) }, icon(it.icon), h('span', {}, it.label), it.soon ? h('span', { class: 'soon' }, 'pronto') : null));
+    const main = h('div', { class: 'ttabs' });
+    for (const t of this.mainTabs()) {
+      const on = t.id === 'g:' + group;
+      const b = h('button', { class: 'ttab' + (on ? ' on' : ''), onclick: () => { if (t.id.startsWith('g:')) this.showMainTabs(t.id.slice(2)); else this.openTool(t.id); } }, t.label);
+      main.append(b);
+      if (on) requestAnimationFrame(() => b.scrollIntoView({ inline: 'center', block: 'nearest' }));
+    }
+    this.tabsBox.append(sub, main);
   }
-  showGroup(g) {
-    this.tabsBox.innerHTML = '';
-    const items = [{ id: '__back', label: 'Atrás', icon: 'back' }, ...this.groups()[g]];
-    const bar = tabsBar(items, (id) => { if (id === '__back') this.showMainTabs(); else this.openTool(id); });
-    this.tabsBox.append(bar);
-    this.currentGroup = g;
-  }
+  showGroup(g) { this.showMainTabs(g); }
 
   // ---------------- carga
   async load(file) {
@@ -159,10 +160,10 @@ export class PhotoEditor {
       let base = canvas(W, H);
       if (!canvasFits(W, H)) { let s = 1; while (!canvasFits(Math.round(W * s), Math.round(H * s)) && s > 0.2) s *= 0.85; base = canvas(W * s, H * s); }
       base.getContext('2d').drawImage(bmp, 0, 0, base.width, base.height);
-      this.orig = base;
       this.origPrev = scaledCanvas(base, PREV_MAX);
       this.origType = file.type;
       this.setBase(base, { noHistory: true });
+      this.origSnap = this.cur;
       this.pushHistory('Abrir');
       this.layout();
       toast(`${W} × ${H} px · se exporta a resolución completa`);
@@ -172,13 +173,119 @@ export class PhotoEditor {
   }
 
   setBase(c, { noHistory = false, label = 'Editar' } = {}) {
-    this.base = c;
-    this.basePrev = scaledCanvas(c, PREV_MAX);
-    this.prevScale = this.basePrev.width / c.width;
+    this.setCur(new Snap(c));
+    if (!noHistory) this.pushHistory(label);
+  }
+  /** Activa una instantánea (su canvas debe estar disponible) */
+  setCur(snap) {
+    const old = this.cur;
+    this.cur = snap; snap.used = performance.now();
+    (this.snaps ||= new Set()).add(snap);
+    this.base = snap.c;
+    if (old !== snap || !this.basePrev) { if (this.basePrev && this.basePrev !== this.origPrev) releaseCanvas(this.basePrev); this.basePrev = scaledCanvas(snap.c, PREV_MAX); }
+    this.prevScale = this.basePrev.width / snap.c.width;
     this.srcVersion = (this.srcVersion || 0) + 1;
     this.faces = null; this.segCache = null;
-    if (!noHistory) this.pushHistory(label);
     this.layout();
+    this.manageMemory();
+    this.scheduleSave();
+  }
+  /** Comprime y libera las instantáneas que no se usan para no agotar la memoria (sobre todo en iPhone) */
+  manageMemory() {
+    const ref = new Set([this.cur]);
+    for (const e of this.history) ref.add(e.snap);
+    for (const e of [...(this.toolUndo || []), ...(this.toolRedo || [])]) if (e.snap) ref.add(e.snap);
+    if (this.toolBase0) ref.add(this.toolBase0);
+    if (this.origSnap) ref.add(this.origSnap);
+    for (const s of this.snaps) if (!ref.has(s)) { if (s.c) releaseCanvas(s.c); s.c = null; this.snaps.delete(s); }
+    let used = 0;
+    const keep = new Set();
+    for (const s of [...ref].sort((a, b) => (a === this.cur ? -1 : b === this.cur ? 1 : b.used - a.used))) {
+      if (!s.c) continue;
+      const bytes = s.w * s.h * 4;
+      if (s === this.cur || used + bytes <= PIXEL_BUDGET) { keep.add(s); used += bytes; }
+    }
+    this._keep = keep;
+    for (const s of ref) if (s.c && !keep.has(s)) s.release(() => s !== this.cur && !this._keep.has(s));
+  }
+  /** Parchea una zona de la imagen dentro de una herramienta (curar, remover) guardando el antes/después */
+  toolPatch(rect, draw) {
+    if (!this.toolOwned) {
+      // copia al escribir: la instantánea original queda intacta para "Cancelar"
+      const c = canvas(this.base.width, this.base.height); c.getContext('2d').drawImage(this.base, 0, 0);
+      this.setCur(new Snap(c)); this.toolOwned = true;
+    }
+    const x = this.base.getContext('2d');
+    const r = { x: Math.max(0, Math.floor(rect.x)), y: Math.max(0, Math.floor(rect.y)) };
+    r.w = Math.min(this.base.width - r.x, Math.ceil(rect.w)); r.h = Math.min(this.base.height - r.y, Math.ceil(rect.h));
+    const before = x.getImageData(r.x, r.y, r.w, r.h);
+    draw(x);
+    const after = x.getImageData(r.x, r.y, r.w, r.h);
+    this.toolUndo.push({ patch: { r, before, after } }); if (this.toolUndo.length > 40) this.toolUndo.shift();
+    this.toolRedo = [];
+    this.patchDone(r);
+  }
+  patchDone(r) {
+    this.cur.touch();
+    const s = this.prevScale, px = this.basePrev.getContext('2d');
+    const x0 = Math.floor(r.x * s) - 1, y0 = Math.floor(r.y * s) - 1, x1 = Math.ceil((r.x + r.w) * s) + 1, y1 = Math.ceil((r.y + r.h) * s) + 1;
+    px.imageSmoothingQuality = 'high';
+    px.drawImage(this.base, x0 / s, y0 / s, (x1 - x0) / s, (y1 - y0) / s, x0, y0, x1 - x0, y1 - y0);
+    this.srcVersion++; this.faces = null; this.segCache = null;
+    if (this.toolSrc) { this.toolSrc = this.basePrev; this.toolSrcDirty = true; }
+    this.updateHistBtns(); this.requestRender(); this.scheduleSave();
+  }
+  /** Recupera la vista (y la imagen si iOS la descartó de la memoria de vídeo) */
+  async recover(manual) {
+    if (!this.cur) return;
+    if (this.gl.isLost()) {
+      const c = h('canvas', { class: 'gl' }); this.glC.replaceWith(c); this.glC = c;
+      this.gl = new GLRenderer(c); this.gl.onRestore = () => { this._texKey = null; this.requestRender(); };
+    }
+    if (!this.cur.c) { await this.cur.canvas(); this.base = this.cur.c; }
+    if (!this.basePrev || !this.basePrev.width) this.basePrev = scaledCanvas(this.base, PREV_MAX);
+    this._texKey = null;
+    if (manual) this.view = { z: 1, tx: 0, ty: 0 };
+    this.layout();
+    if (manual) toast('Imagen centrada');
+  }
+  // ---------------- guardado automático (para "seguir editando" si la app se cierra)
+  scheduleSave() {
+    if (this.noAutosave) return;
+    clearTimeout(this._saveT);
+    this._saveT = setTimeout(() => this.saveNow(), IS_IOS ? 2500 : 1500);
+  }
+  async saveNow() {
+    if (!this.cur || this._saving) { if (this._saving) this.scheduleSave(); return; }
+    this._saving = true;
+    try {
+      const snap = this.cur;
+      const blob = await snap.encode();
+      await saveSession('photo', {
+        name: this.file?.name || 'foto', type: this.origType, file: this.file, w: snap.w, h: snap.h, base: blob,
+        untouched: snap === this.origSnap && snap.ver === 0,
+        state: await serializeState(this.tool ? this.toolSnap : this.state), time: Date.now(),
+      });
+    } catch (e) { console.warn('autosave', e); }
+    finally { this._saving = false; }
+  }
+  /** Restaura una sesión guardada */
+  async restoreSession(sess) {
+    const b = busy('Recuperando tu edición…');
+    try {
+      this.file = sess.file instanceof Blob ? new File([sess.file], sess.name, { type: sess.type }) : null;
+      this.origType = sess.type;
+      const bmp = await createImageBitmap(sess.base, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+      const c = canvas(bmp.width, bmp.height); c.getContext('2d').drawImage(bmp, 0, 0); bmp.close && bmp.close();
+      this.state = await deserializeState(sess.state, defaultState());
+      if (this.file) { try { const ob = await loadImageFile(this.file); this.origPrev = scaledCanvas(ob, PREV_MAX); ob.close && ob.close(); } catch { /* */ } }
+      this.setBase(c, { noHistory: true });
+      this.origPrev ||= this.basePrev;
+      if (sess.untouched) this.origSnap = this.cur;
+      this.pushHistory('Recuperado');
+      toast('Edición recuperada');
+    } catch (e) { console.error(e); toast('No se pudo recuperar: ' + e.message, 4000); }
+    finally { b.close(); }
   }
 
   // ---------------- geometría del escenario
@@ -218,7 +325,7 @@ export class PhotoEditor {
     Object.assign(this.bgC.style, { left: 0, top: 0, width: cw + 'px', height: chh + 'px' });
     const ir = g.img;
     Object.assign(this.glC.style, { left: ir.x * k + 'px', top: ir.y * k + 'px', width: ir.w * k + 'px', height: ir.h * k + 'px' });
-    const maxPx = 4096;
+    const maxPx = IS_IOS ? 2560 : 4096;
     let gw = Math.round(ir.w * k * dpr * this.view.z), ghh = Math.round(ir.h * k * dpr * this.view.z);
     const s = Math.min(1, maxPx / Math.max(gw, ghh));
     this.gl.resize(Math.max(1, gw * s), Math.max(1, ghh * s));
@@ -389,13 +496,14 @@ export class PhotoEditor {
     this.ov.select(null);
     this.tool = t;
     this.toolSnap = cloneState(this.state);
-    this.toolBase0 = { base: this.base, basePrev: this.basePrev };
+    this.toolBase0 = this.cur; this.toolOwned = false;
     this.toolUndo = []; this.toolRedo = [];
     this.updateHistBtns();
     this.panel.innerHTML = '';
     this.panelTitle.textContent = t.label;
     this.panelHead.classList.remove('hidden');
     this.tabsBox.classList.add('hidden');
+    this.bottom.classList.add('tool-on');
     try { t.open(this, this.panel); } catch (e) { console.error(e); toast('Error: ' + e.message); }
     this.layout();
   }
@@ -408,74 +516,71 @@ export class PhotoEditor {
         if (t.cancel) t.cancel(this);
         this.state = this.toolSnap;
         // deshacer también los cambios de píxeles hechos dentro de la herramienta (curar, remover…)
-        if (this.toolBase0 && this.base !== this.toolBase0.base) this.restoreBase(this.toolBase0);
+        if (this.toolBase0 && this.cur !== this.toolBase0) { await this.toolBase0.canvas(); this.setCur(this.toolBase0); }
       }
       if (t.close) t.close(this);
       if (apply && t.history !== false) this.commit(t.label);
     } catch (e) { console.error(e); toast('Error: ' + e.message, 4000); }
     this._closing = false;
     this.tool = null; this.toolSrc = null; this.toolDims = null; this.disp = null; this.pointerTool = null; this.plainStage = false; this.hideOverlays = false;
-    this.toolUndo = []; this.toolRedo = []; this.toolBase0 = null;
+    this.toolUndo = []; this.toolRedo = []; this.toolBase0 = null; this.toolOwned = false;
     this.updateHistBtns();
+    this.manageMemory();
     this.panel.innerHTML = '';
     this.panelHead.classList.add('hidden');
     this.tabsBox.classList.remove('hidden');
+    this.bottom.classList.remove('tool-on');
     this.layout();
   }
 
   // ---------------- historial
-  historyLimit() { return clamp(Math.floor(700e6 / (this.base.width * this.base.height * 4)), 4, 30); }
+  historyLimit() { return IS_IOS ? 25 : 40; }
   pushHistory(label) {
     this.history = this.history.slice(0, this.hIndex + 1);
-    this.history.push({ label, base: this.base, basePrev: this.basePrev, state: cloneState(this.state) });
+    this.history.push({ label, snap: this.cur, state: cloneState(this.state) });
     const lim = this.historyLimit();
     while (this.history.length > lim) this.history.shift();
     this.hIndex = this.history.length - 1;
     this.updateHistBtns();
+    this.manageMemory();
+    this.scheduleSave();
   }
   commit(label) { this.pushHistory(label); this.requestRender(); }
-  restore(i) {
+  async restore(i) {
     const e = this.history[i];
+    if (e.snap !== this.cur) { const b = e.snap.c ? null : busy('Cargando…'); try { await e.snap.canvas(); } finally { b && b.close(); } }
     this.hIndex = i;
-    const baseChanged = e.base !== this.base;
-    this.base = e.base; this.basePrev = e.basePrev; this.state = cloneState(e.state);
-    this.prevScale = this.basePrev.width / this.base.width;
-    if (baseChanged) { this.srcVersion++; this.faces = null; this.segCache = null; }
+    this.state = cloneState(e.state);
+    if (e.snap !== this.cur) this.setCur(e.snap); else this.scheduleSave();
     this.ov.select(null);
     this.updateHistBtns();
     this.layout();
   }
-  /** Cambia los píxeles dentro de una herramienta guardando un paso para deshacer */
+  /** Cambia toda la imagen dentro de una herramienta guardando un paso para deshacer */
   toolSetBase(c) {
-    this.toolUndo.push({ base: this.base, basePrev: this.basePrev });
+    this.toolUndo.push({ snap: this.cur });
     if (this.toolUndo.length > 25) this.toolUndo.shift();
     this.toolRedo = [];
     this.setBase(c, { noHistory: true });
+    this.toolOwned = false;
     this.updateHistBtns();
   }
-  restoreBase(b) {
-    this.base = b.base; this.basePrev = b.basePrev; this.prevScale = b.basePrev.width / b.base.width;
-    this.srcVersion++; this.faces = null; this.segCache = null;
-    this.layout();
-  }
-  undo() {
-    if (this.tool) {
-      const prev = this.toolUndo.pop(); if (!prev) return;
-      this.toolRedo.push({ base: this.base, basePrev: this.basePrev });
-      this.restoreBase(prev); this.tool.onBaseChange && this.tool.onBaseChange(this); this.updateHistBtns();
-      return;
+  async _toolStep(from, to) {
+    const e = from.pop(); if (!e) return;
+    if (e.patch) {
+      const { r, before, after } = e.patch;
+      const wasUndo = from === this.toolUndo;
+      this.base.getContext('2d').putImageData(wasUndo ? before : after, r.x, r.y);
+      to.push(e); this.patchDone(r);
+    } else {
+      to.push({ snap: this.cur });
+      await e.snap.canvas(); this.setCur(e.snap); this.toolOwned = false;
     }
-    if (this.hIndex > 0) this.restore(this.hIndex - 1);
+    this.tool && this.tool.onBaseChange && this.tool.onBaseChange(this);
+    this.updateHistBtns();
   }
-  redo() {
-    if (this.tool) {
-      const nx = this.toolRedo.pop(); if (!nx) return;
-      this.toolUndo.push({ base: this.base, basePrev: this.basePrev });
-      this.restoreBase(nx); this.tool.onBaseChange && this.tool.onBaseChange(this); this.updateHistBtns();
-      return;
-    }
-    if (this.hIndex < this.history.length - 1) this.restore(this.hIndex + 1);
-  }
+  undo() { if (this.tool) return this._toolStep(this.toolUndo, this.toolRedo); if (this.hIndex > 0) return this.restore(this.hIndex - 1); }
+  redo() { if (this.tool) return this._toolStep(this.toolRedo, this.toolUndo); if (this.hIndex < this.history.length - 1) return this.restore(this.hIndex + 1); }
   updateHistBtns() {
     if (this.tool) { this.btnUndo.disabled = !this.toolUndo?.length; this.btnRedo.disabled = !this.toolRedo?.length; return; }
     this.btnUndo.disabled = this.hIndex <= 0; this.btnRedo.disabled = this.hIndex >= this.history.length - 1;
@@ -551,26 +656,25 @@ export class PhotoEditor {
       this.drawBg(ctx, 1, false);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.drawImage(img, geo.img.x, geo.img.y);
+      if (img !== base) releaseCanvas(img);
       this.drawFrameTop(ctx);
       for (const o of state.overlays) drawObj(ctx, o, geo.SW, geo.SH);
       return out;
     } finally { this.geo = saved.geo; this.state = saved.state; }
   }
   isUntouched() {
-    return this.base === this.orig && JSON.stringify({ ...this.state, overlays: this.state.overlays.length }) === JSON.stringify({ ...defaultState(), overlays: 0 });
+    return this.cur === this.origSnap && this.cur.ver === 0 && JSON.stringify({ ...this.state, overlays: this.state.overlays.length }) === JSON.stringify({ ...defaultState(), overlays: 0 });
   }
 
   async exportDialog() {
     if (!this.base) return;
     if (this.tool) await this.closeTool(true);
     const untouched = this.isUntouched();
-    const hasAlpha = this.state.overlays.length >= 0 && (this.base !== this.orig || /png|webp/.test(this.origType));
     const opts = [];
     if (untouched) opts.push({ id: 'orig', label: 'Archivo original', desc: 'Sin cambios: se guarda el archivo tal cual, bit a bit', icon: 'download' });
     opts.push({ id: 'png', label: 'PNG · sin pérdida', desc: 'Recomendado: 0% de pérdida de calidad, resolución completa', icon: 'download' });
     opts.push({ id: 'jpg', label: 'JPEG · calidad máxima (100%)', desc: 'Archivo más pequeño; compresión mínima, casi imperceptible', icon: 'download' });
     opts.push({ id: 'webp', label: 'WebP · calidad máxima', desc: 'Moderno y ligero', icon: 'download' });
-    void hasAlpha;
     const fmt = await choose('Exportar foto', opts);
     if (!fmt) return;
     const b = busy('Generando imagen a resolución completa…');
@@ -581,8 +685,13 @@ export class PhotoEditor {
       const out = this.composeFull();
       const type = fmt === 'png' ? 'image/png' : fmt === 'jpg' ? 'image/jpeg' : 'image/webp';
       let src = out;
-      if (fmt === 'jpg') { src = canvas(out.width, out.height); const x = src.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, src.width, src.height); x.drawImage(out, 0, 0); }
+      if (fmt === 'jpg') {
+        if (out !== this.base) { const x = out.getContext('2d'); x.globalCompositeOperation = 'destination-over'; x.fillStyle = '#fff'; x.fillRect(0, 0, out.width, out.height); x.globalCompositeOperation = 'source-over'; }
+        else { src = canvas(out.width, out.height); const x = src.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, src.width, src.height); x.drawImage(out, 0, 0); }
+      }
       const blob = await canvasToBlob(src, type, 1);
+      if (src !== this.base) releaseCanvas(src);
+      if (out !== this.base && out !== src) releaseCanvas(out);
       b.close();
       await saveBlob(blob, `${name}-editada.${fmt === 'jpg' ? 'jpg' : fmt}`);
       toast(`Exportada: ${out.width}×${out.height} px · ${(blob.size / 1e6).toFixed(1)} MB`, 3500);
@@ -596,6 +705,10 @@ export class PhotoEditor {
       if (r !== 'exit') return;
     }
     this._ro.disconnect();
+    clearTimeout(this._saveT); this.noAutosave = true;
+    document.removeEventListener('visibilitychange', this._vis);
+    clearSession('photo');
+    for (const sn of this.snaps || []) if (sn.c) releaseCanvas(sn.c);
     this.onExit && this.onExit();
   }
 }

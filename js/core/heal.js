@@ -1,6 +1,5 @@
 // "Curar" sutil: dentro de la zona del pincel detecta SÓLO la imperfección (granito, mancha, punto)
 // comparándola con la piel de alrededor, y rellena únicamente esos píxeles con textura de piel real.
-import { canvas } from './ui.js';
 import { inpaintData } from './inpaint.js';
 
 function boxBlur(src, w, h, r) {
@@ -22,7 +21,7 @@ function boxBlur(src, w, h, r) {
  * base: canvas a resolución completa. stroke: {pts:[[nx,ny]...], size (diámetro relativo al ancho)}.
  * strength 0..1. Devuelve {canvas, pixels} o null si no encontró nada que curar.
  */
-export async function healBlemish(base, stroke, strength = 1, pass = 0) {
+export async function healBlemish(base, stroke, strength = 1) {
   const W = base.width, H = base.height;
   const r = Math.max(2, (stroke.size * W) / 2);
   const pts = stroke.pts.map(([x, y]) => [x * W, y * H]);
@@ -33,7 +32,7 @@ export async function healBlemish(base, stroke, strength = 1, pass = 0) {
   const rw = Math.min(W, Math.ceil(x1 + pad)) - rx, rh = Math.min(H, Math.ceil(y1 + pad)) - ry;
   if (rw < 4 || rh < 4) return null;
   const img = base.getContext('2d').getImageData(rx, ry, rw, rh);
-  const d = img.data, n = rw * rh;
+  let d = img.data; const n = rw * rh;
 
   // 1) zona cubierta por el pincel
   const inB = new Uint8Array(n);
@@ -50,6 +49,8 @@ export async function healBlemish(base, stroke, strength = 1, pass = 0) {
     stamp(bx, by);
   }
 
+  let total = 0;
+  for (let pass = 0; pass < 2; pass++) {
   // 2) luminancia y rojez vs. su entorno
   const Lum = new Float32Array(n), Red = new Float32Array(n);
   for (let i = 0; i < n; i++) {
@@ -64,7 +65,7 @@ export async function healBlemish(base, stroke, strength = 1, pass = 0) {
   // 3) umbral robusto (mediana + MAD) dentro del pincel
   const vals = [];
   for (let i = 0; i < n; i++) if (inB[i]) vals.push(dv[i]);
-  if (!vals.length) return null;
+  if (!vals.length) break;
   vals.sort((a, b) => a - b);
   const med = vals[vals.length >> 1];
   const dev = vals.map((v) => Math.abs(v - med)).sort((a, b) => a - b)[vals.length >> 1] * 1.4826 + 1e-4;
@@ -85,7 +86,7 @@ export async function healBlemish(base, stroke, strength = 1, pass = 0) {
   };
   let { m, c } = detect(3.2);
   if (!c && pass === 0) ({ m, c } = detect(2.0));
-  if (!c) return null;
+  if (!c) break;
 
   // 4) quitar puntos sueltos (ruido de 1-2 px) y dilatar un poco para cubrir el borde
   const lab = new Int32Array(n), sizes = [0];
@@ -99,7 +100,7 @@ export async function healBlemish(base, stroke, strength = 1, pass = 0) {
   for (let i = 0; i < n; i++) if (m[i] && sizes[lab[i]] < minArea) m[i] = 0;
   // dilatación según el tamaño de la imperfección (no del pincel): un punto pequeño sigue siendo pequeño
   let area = 0; for (let i = 0; i < n; i++) if (m[i]) area++;
-  if (!area) return null;
+  if (!area) break;
   const dil = Math.max(2, Math.min(Math.round(r * 0.15), Math.round(Math.sqrt(area) * 0.3)));
   const hole = new Uint8Array(n); let count = 0;
   for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) {
@@ -109,7 +110,7 @@ export async function healBlemish(base, stroke, strength = 1, pass = 0) {
       const k = yy * rw + xx; if (!hole[k]) { hole[k] = 1; count++; }
     }
   }
-  if (!count) return null;
+  if (!count) break;
 
   // 5) rellenar sólo esos píxeles con textura de piel cercana
   const fill = await inpaintData(rw, rh, new Uint8ClampedArray(d), hole);
@@ -121,10 +122,8 @@ export async function healBlemish(base, stroke, strength = 1, pass = 0) {
     if (a <= 0) continue;
     for (let ch = 0; ch < 3; ch++) out[i * 4 + ch] = d[i * 4 + ch] * (1 - a) + fill[i * 4 + ch] * a;
   }
-  const res = canvas(W, H), x = res.getContext('2d');
-  x.drawImage(base, 0, 0);
-  x.putImageData(new ImageData(out, rw, rh), rx, ry);
-  // segunda pasada para eliminar restos (halo) de la imperfección
-  if (pass === 0) { const again = await healBlemish(res, stroke, strength, 1); if (again) return { canvas: again.canvas, pixels: count + again.pixels }; }
-  return { canvas: res, pixels: count, box: { x: rx, y: ry, w: rw, h: rh } };
+  d = out; total += count;
+  }
+  if (!total) return null;
+  return { rect: { x: rx, y: ry, w: rw, h: rh }, data: new ImageData(d, rw, rh), pixels: total };
 }

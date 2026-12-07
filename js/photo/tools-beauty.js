@@ -2,7 +2,7 @@
 // pinceles de piel (suavizar, corrector, curar, iluminar, mate, arrugas, ojeras, detalle, textura, dientes),
 // maquillaje, ocultar cara, tono de piel, cuerpo manual y pincel de ajustes.
 import { h, slider, chips, swatches, toast, busy, canvas, clamp, soonBox, SWATCHES } from '../core/ui.js';
-import { sharedRenderer, renderFull, defaultAdj, addAdj } from '../core/gl.js';
+import { sharedRenderer, renderFull, defaultAdj, addAdj, TILE_MAX, releaseCanvas } from '../core/gl.js';
 import { DispField, faceOps, FACE_SLIDERS, faceFrame } from '../core/warp.js';
 import { FACE } from '../core/ai.js';
 import { newSticker } from '../core/overlay.js';
@@ -104,40 +104,42 @@ function restoreField(f, cx, cy, r, k) {
 }
 
 // ======================= Efectos para pinceles
-function glAdjCanvas(src, adj, effect) { return renderFull(src, { adj: addAdj(defaultAdj(), adj, 1), effect, mips: true }); }
-function bilateral(src, rel, range, passes = 1) {
-  let c = src; const r = Math.max(1.5, Math.max(src.width, src.height) * rel);
-  for (let i = 0; i < passes; i++) c = sharedRenderer().filterCanvas(c, 'bilateral', r, range);
-  return c;
+// c = {ref, full, frame}: tamaño de la imagen completa cuando src es sólo un bloque
+const refOf = (s, c) => (c && c.ref) || Math.max(s.width, s.height);
+function glAdjCanvas(src, adj, effect, c) { return renderFull(src, { adj: addAdj(defaultAdj(), adj, 1), effect, mips: true, frame0: c?.frame, full0: c?.full }); }
+function bilateral(src, rel, range, passes = 1, c) {
+  let out = src; const r = Math.max(1.5, refOf(src, c) * rel);
+  for (let i = 0; i < passes; i++) { const n = sharedRenderer().filterCanvas(out, 'bilateral', r, range); if (out !== src) releaseCanvas(out); out = n; }
+  return out;
 }
-function tintCanvas(src, color, bright = 0) {
+function tintCanvas(src, color, bright = 0, cc) {
   const c = canvas(src.width, src.height), x = c.getContext('2d');
   x.drawImage(src, 0, 0);
   x.globalCompositeOperation = 'color'; x.globalAlpha = 0.55; x.fillStyle = color; x.fillRect(0, 0, c.width, c.height);
   x.globalAlpha = 1; x.globalCompositeOperation = 'destination-in'; x.drawImage(src, 0, 0);
-  return bright ? glAdjCanvas(c, { exposure: bright * 0.4 }) : c;
+  return bright ? glAdjCanvas(c, { exposure: bright * 0.4 }, null, cc) : c;
 }
 export const BRUSH_FX = {
-  smooth: { label: 'Suavizar', make: (s) => bilateral(s, 0.006, 0.09, 2), skin: true },
-  conceal: { label: 'Corrector', make: (s) => bilateral(s, 0.012, 0.16, 2) },
+  smooth: { label: 'Suavizar', make: (s, o, c) => bilateral(s, 0.006, 0.09, 2, c), skin: true },
+  conceal: { label: 'Corrector', make: (s, o, c) => bilateral(s, 0.012, 0.16, 2, c) },
   heal: { label: 'Curar', heal: true },
-  glow: { label: 'Iluminar', make: (s) => glAdjCanvas(s, { exposure: 0.12, glow: 0.45, highlights: 0.1 }) },
-  matte: { label: 'Mate (quitar brillo)', make: (s) => glAdjCanvas(s, { highlights: -0.55, whites: -0.3, saturation: 0.05 }), skin: true },
-  fade: { label: 'Fade', make: (s) => glAdjCanvas(s, { fade: 0.6, contrast: -0.3 }) },
-  wrinkles: { label: 'Arrugas', make: (s) => bilateral(s, 0.005, 0.13, 3) },
-  circles: { label: 'Ojeras', make: (s) => glAdjCanvas(bilateral(s, 0.004, 0.12), { exposure: 0.18, shadows: 0.45, saturation: -0.12, temp: 0.06 }) },
-  detail: { label: 'Detalle', make: (s) => glAdjCanvas(s, { sharpen: 0.7, clarity: 0.3 }) },
-  texture: { label: 'Textura', make: (s) => glAdjCanvas(s, { clarity: 0.7, sharpen: 0.35 }) },
-  structure: { label: 'Estructura', make: (s) => glAdjCanvas(s, { clarity: 0.9, contrast: 0.15 }) },
-  teeth: { label: 'Blanquear dientes', make: (s) => glAdjCanvas(s, { saturation: -0.55, exposure: 0.14, temp: -0.12, hsl: [[0, 0, 0], [0, -0.5, 0.3], [0, -0.7, 0.4], 0, 0, 0, 0, 0].map((x) => x || [0, 0, 0]) }) },
-  lighten: { label: 'Aclarar', make: (s) => glAdjCanvas(s, { exposure: 0.35 }) },
-  darken: { label: 'Oscurecer', make: (s) => glAdjCanvas(s, { exposure: -0.35 }) },
-  saturate: { label: 'Saturar', make: (s) => glAdjCanvas(s, { saturation: 0.6 }) },
-  desat: { label: 'Desaturar', make: (s) => glAdjCanvas(s, { saturation: -1 }) },
-  blur: { label: 'Desenfocar', make: (s) => sharedRenderer().filterCanvas(s, 'gauss', Math.max(2, Math.max(s.width, s.height) * 0.006)) },
-  sharpen: { label: 'Nitidez', make: (s) => glAdjCanvas(s, { sharpen: 0.8 }) },
-  mosaic: { label: 'Mosaico', make: (s) => glAdjCanvas(s, {}, { id: 4, amount: 0.35 }) },
-  tone: { label: 'Tono', make: (s, o) => tintCanvas(s, o.color || '#e8b796', o.bright || 0), skin: true },
+  glow: { label: 'Iluminar', make: (s, o, c) => glAdjCanvas(s, { exposure: 0.12, glow: 0.45, highlights: 0.1 }, null, c) },
+  matte: { label: 'Mate (quitar brillo)', make: (s, o, c) => glAdjCanvas(s, { highlights: -0.55, whites: -0.3, saturation: 0.05 }, null, c), skin: true },
+  fade: { label: 'Fade', make: (s, o, c) => glAdjCanvas(s, { fade: 0.6, contrast: -0.3 }, null, c) },
+  wrinkles: { label: 'Arrugas', make: (s, o, c) => bilateral(s, 0.005, 0.13, 3, c) },
+  circles: { label: 'Ojeras', make: (s, o, c) => { const b = bilateral(s, 0.004, 0.12, 1, c); const r = glAdjCanvas(b, { exposure: 0.18, shadows: 0.45, saturation: -0.12, temp: 0.06 }, null, c); releaseCanvas(b); return r; } },
+  detail: { label: 'Detalle', make: (s, o, c) => glAdjCanvas(s, { sharpen: 0.7, clarity: 0.3 }, null, c) },
+  texture: { label: 'Textura', make: (s, o, c) => glAdjCanvas(s, { clarity: 0.7, sharpen: 0.35 }, null, c) },
+  structure: { label: 'Estructura', make: (s, o, c) => glAdjCanvas(s, { clarity: 0.9, contrast: 0.15 }, null, c) },
+  teeth: { label: 'Blanquear dientes', make: (s, o, c) => glAdjCanvas(s, { saturation: -0.55, exposure: 0.14, temp: -0.12, hsl: [[0, 0, 0], [0, -0.5, 0.3], [0, -0.7, 0.4], 0, 0, 0, 0, 0].map((x) => x || [0, 0, 0]) }, null, c) },
+  lighten: { label: 'Aclarar', make: (s, o, c) => glAdjCanvas(s, { exposure: 0.35 }, null, c) },
+  darken: { label: 'Oscurecer', make: (s, o, c) => glAdjCanvas(s, { exposure: -0.35 }, null, c) },
+  saturate: { label: 'Saturar', make: (s, o, c) => glAdjCanvas(s, { saturation: 0.6 }, null, c) },
+  desat: { label: 'Desaturar', make: (s, o, c) => glAdjCanvas(s, { saturation: -1 }, null, c) },
+  blur: { label: 'Desenfocar', make: (s, o, c) => sharedRenderer().filterCanvas(s, 'gauss', Math.max(2, refOf(s, c) * 0.006)) },
+  sharpen: { label: 'Nitidez', make: (s, o, c) => glAdjCanvas(s, { sharpen: 0.8 }, null, c) },
+  mosaic: { label: 'Mosaico', make: (s, o, c) => glAdjCanvas(s, {}, { id: 4, amount: 0.35 }, c) },
+  tone: { label: 'Tono', make: (s, o, c) => tintCanvas(s, o.color || '#e8b796', o.bright || 0, c), skin: true },
 };
 
 // ======================= Herramienta genérica de pincel
@@ -230,7 +232,7 @@ function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra } = {})
           const { healBlemish } = await import('../core/heal.js');
           const res = await healBlemish(ed.base, s, this.amount);
           if (ed.tool !== this) return;
-          if (res) { ed.toolSetBase(res.canvas); ed.toolSrc = ed.basePrev; ed.toolSrcDirty = true; }
+          if (res) ed.toolPatch(res.rect, (ctx) => ctx.putImageData(res.data, res.rect.x, res.rect.y));
           else toast('No se detectó ninguna imperfección en esa zona', 1600);
         } catch (e) { console.error(e); toast('Error al curar: ' + e.message); }
         finally { clearInterval(tick); this.healing = this.healing.filter((m) => m !== mark); ed.requestRender(); }
@@ -254,13 +256,12 @@ function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra } = {})
       const b = busy('Aplicando a resolución completa…');
       try {
         await new Promise((r) => setTimeout(r, 20));
-        const W = ed.base.width, H = ed.base.height;
-        const mask = canvas(W, H), mx = mask.getContext('2d');
-        mx.imageSmoothingQuality = 'high';
-        if (this.autoMask) mx.drawImage(this.autoMask, 0, 0, W, H);
-        for (const s of this.strokes) for (let i = 0; i < s.pts.length; i++) drawStrokeSeg(mx, s, i, W, H);
-        const eff = this.effect(ed, ed.base, true);
-        ed.setBase(compositeMasked(ed.base, eff, mask, this.amount), { noHistory: true });
+        const fxDef = BRUSH_FX[this.fx], opts = this.opts;
+        const out = tiledBrush(ed.base, (tile, cc) => fxDef.make(tile, opts, cc), (mx, W, H) => {
+          if (this.autoMask) mx.drawImage(this.autoMask, 0, 0, W, H);
+          for (const s of this.strokes) for (let i = 0; i < s.pts.length; i++) drawStrokeSeg(mx, s, i, W, H);
+        }, this.amount, this.strokes, !!this.autoMask);
+        ed.setBase(out, { noHistory: true });
       } finally { b.close(); }
     },
   };
@@ -279,6 +280,40 @@ function drawStrokeSeg(x, s, i, W, H) {
   const dx = (p[0] - q[0]) * W, dy = (p[1] - q[1]) * H, d = Math.hypot(dx, dy), step = Math.max(1, r * 0.25);
   for (let t = step; t <= d; t += step) dab(q[0] * W + (dx * t) / d, q[1] * H + (dy * t) / d);
   x.globalCompositeOperation = 'source-over';
+}
+/**
+ * Aplica un efecto con máscara a resolución completa por bloques (poca memoria).
+ * make(tile, {ref, full, frame}) → canvas del efecto; paintMask(ctx, W, H) dibuja la máscara en coords completas.
+ * Sólo se procesan los bloques que tocan los trazos (o todos si hay máscara automática).
+ */
+export function tiledBrush(base, make, paintMask, amount, strokes = [], all = true, paintBg = null) {
+  const W = base.width, H = base.height, ref = Math.max(W, H);
+  const out = canvas(W, H), ox = out.getContext('2d');
+  if (paintBg) paintBg(ox, W, H); else ox.drawImage(base, 0, 0);
+  const margin = Math.ceil(ref * 0.03) + 8, T = Math.max(512, Math.min(TILE_MAX, 4096) - 2 * margin);
+  // zona afectada
+  let bx0 = 0, by0 = 0, bx1 = W, by1 = H;
+  if (!all) {
+    bx0 = W; by0 = H; bx1 = 0; by1 = 0;
+    for (const s of strokes) { const r = (s.size * W) / 2 + 2; for (const [x, y] of s.pts) { bx0 = Math.min(bx0, x * W - r); by0 = Math.min(by0, y * H - r); bx1 = Math.max(bx1, x * W + r); by1 = Math.max(by1, y * H + r); } }
+    bx0 = Math.max(0, Math.floor(bx0)); by0 = Math.max(0, Math.floor(by0)); bx1 = Math.min(W, Math.ceil(bx1)); by1 = Math.min(H, Math.ceil(by1));
+  }
+  for (let y = by0; y < by1; y += T) for (let x = bx0; x < bx1; x += T) {
+    const cw = Math.min(T, bx1 - x), ch = Math.min(T, by1 - y);
+    const sx = Math.max(0, x - margin), sy = Math.max(0, y - margin);
+    const tw = Math.min(W, x + cw + margin) - sx, th = Math.min(H, y + ch + margin) - sy;
+    const tile = canvas(tw, th); tile.getContext('2d').drawImage(base, sx, sy, tw, th, 0, 0, tw, th);
+    const eff = make(tile, { ref, full: [W, H], frame: [sx / W, sy / H, tw / W, th / H] });
+    const m = canvas(cw, ch), mx = m.getContext('2d');
+    mx.imageSmoothingQuality = 'high'; mx.translate(-x, -y); paintMask(mx, W, H);
+    const ex = eff.getContext('2d');
+    ex.globalCompositeOperation = 'destination-in'; ex.drawImage(m, x - sx, y - sy);
+    ox.globalAlpha = amount;
+    ox.drawImage(eff, x - sx, y - sy, cw, ch, x, y, cw, ch);
+    ox.globalAlpha = 1;
+    releaseCanvas(m); if (eff !== tile) releaseCanvas(eff); releaseCanvas(tile);
+  }
+  return out;
 }
 export function compositeMasked(base, eff, mask, amount) {
   const W = base.width, H = base.height;
@@ -419,10 +454,14 @@ const hideFaceTool = {
     upd();
   },
   maskFor(W, H, s, kind) {
-    const m = canvas(W, H), x = m.getContext('2d');
+    const m = canvas(W, H);
+    this.paintFaces(m.getContext('2d'), s, kind, '#fff');
+    return m;
+  },
+  paintFaces(x, s, kind, color) {
     this.faces.forEach((f, i) => {
       if (!this.sel.has(i)) return;
-      x.fillStyle = '#fff';
+      x.fillStyle = color;
       if (kind === 'bar') {
         const F = faceFrame(f.pts); const c = [(F.eL[0] + F.eR[0]) / 2 * s, (F.eL[1] + F.eR[1]) / 2 * s];
         x.save(); x.translate(c[0], c[1]); x.rotate(F.axis); x.fillRect(-F.eyeDist * 1.1 * s, -F.eyeDist * 0.22 * s, F.eyeDist * 2.2 * s, F.eyeDist * 0.44 * s); x.restore();
@@ -431,7 +470,6 @@ const hideFaceTool = {
         x.save(); x.translate(c[0] * s, c[1] * s); x.rotate(F.axis); x.beginPath(); x.ellipse(0, 0, F.W * 0.62 * s, F.H * 0.68 * s, 0, 0, Math.PI * 2); x.fill(); x.restore();
       }
     });
-    return m;
   },
   build(src, s) {
     const W = src.width, H = src.height;
@@ -457,7 +495,11 @@ const hideFaceTool = {
       for (const o of this.emojiObjs(ed)) ed.state.overlays.push(newSticker(this.emoji, { x: o.cx / g.SW, y: o.cy / g.SH, scale: (o.px / 0.86) / M, rot: o.rot }));
       return;
     }
-    ed.setBase(this.build(ed.base, 1), { noHistory: true });
+    const W = ed.base.width, H = ed.base.height;
+    if (this.mode === 'bar') { const c = canvas(W, H), x = c.getContext('2d'); x.drawImage(ed.base, 0, 0); this.paintFaces(x, 1, 'bar', '#000'); ed.setBase(c, { noHistory: true }); return; }
+    const blur = this.mode === 'blur';
+    ed.setBase(tiledBrush(ed.base, (t, cc) => (blur ? sharedRenderer().filterCanvas(t, 'gauss', cc.ref * 0.02) : glAdjCanvas(t, {}, { id: 4, amount: 0.45 }, cc)),
+      (mx) => this.paintFaces(mx, 1, 'face', '#fff'), 1), { noHistory: true });
   },
 };
 function blackOn(mask) { const c = canvas(mask.width, mask.height), x = c.getContext('2d'); x.drawImage(mask, 0, 0); x.globalCompositeOperation = 'source-in'; x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height); return c; }

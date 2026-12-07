@@ -182,14 +182,16 @@ function removeTool(id, label, magic) {
       const b = busy('Seleccionando objeto con IA…');
       try {
         const { magicSelect, maskToCanvas } = await import('../core/ai.js');
-        const m = await magicSelect(ed.base, clamp(p.nx, 0, 1), clamp(p.ny, 0, 1));
+        const m = await magicSelect(ed.basePrev, clamp(p.nx, 0, 1), clamp(p.ny, 0, 1));
         this.masks.push(maskToCanvas(m, m.w, m.h, { threshold: 0.5, soft: 0.1 }));
         this.redraw(ed);
       } catch (e) { console.error(e); toast('No se pudo usar la IA: ' + e.message, 4000); } finally { b.close(); }
     },
-    buildMask(W, H) {
-      const m = canvas(W, H), x = m.getContext('2d');
+    /** Máscara de una zona: canvas w×h del rectángulo (rx,ry) de una imagen W×H a escala k */
+    buildMask(W, H, w = W, h2 = H, rx = 0, ry = 0, k = 1) {
+      const m = canvas(w, h2), x = m.getContext('2d');
       x.imageSmoothingQuality = 'high';
+      x.setTransform(k, 0, 0, k, -rx * k, -ry * k);
       const dil = Math.max(2, Math.round(Math.max(W, H) * 0.004));
       for (const mk of this.masks) for (let a = 0; a < 12; a++) { const an = (a / 12) * Math.PI * 2; x.drawImage(mk, Math.cos(an) * dil, Math.sin(an) * dil, W, H); }
       for (const s of this.strokes) paintMask(x, s, W, H);
@@ -208,12 +210,11 @@ function removeTool(id, label, magic) {
     async run(ed) {
       if (!this.strokes.length && !this.masks.length) return toast('Marca primero lo que quieres borrar');
       const W = ed.base.width, H = ed.base.height;
-      const mask = this.buildMask(W, H);
-      const { inpaintCanvas } = await import('../core/inpaint.js');
+      const { inpaintMasked } = await import('../core/inpaint.js');
       const b = busy('Borrando y rellenando…');
       try {
-        const out = await inpaintCanvas(ed.base, mask, (p) => b.set(p));
-        if (out) ed.toolSetBase(out);
+        const res = await inpaintMasked(ed.base, (w, h2, rx, ry, k) => this.buildMask(W, H, w, h2, rx, ry, k), (p) => b.set(p));
+        if (res) ed.toolPatch(res.rect, (ctx) => ctx.putImageData(res.data, res.rect.x, res.rect.y));
         this.done = true;
       } catch (e) { console.error(e); toast('Error: ' + e.message); } finally { b.close(); }
       this.clear(ed);
@@ -276,7 +277,21 @@ const cutoutTool = {
     if (!this.aiMask) return;
     this.glmod ||= await import('../core/gl.js');
     const b = busy('Recortando a resolución completa…');
-    try { await new Promise((r) => setTimeout(r, 20)); ed.setBase(this.build(ed.base), { noHistory: true }); } finally { b.close(); }
+    try {
+      await new Promise((r) => setTimeout(r, 20));
+      const src = ed.base, { tiledBrush } = await import('./tools-beauty.js');
+      const bgSmall = this.bg === 'blur' ? this.glmod.sharedRenderer().filterCanvas(scaledCanvas(src, 1024), 'gauss', 12) : null;
+      const out = tiledBrush(src, (t) => t, (mx, W, H) => {
+        mx.drawImage(this.aiMask, 0, 0, W, H);
+        for (const s of this.strokes) paintMask(mx, s, W, H);
+      }, 1, [], true, (o2, W, H) => {
+        if (this.bg === 'color') { o2.fillStyle = this.color; o2.fillRect(0, 0, W, H); }
+        if (this.bg === 'blur') o2.drawImage(bgSmall, 0, 0, W, H);
+        if (this.bg === 'bw') { o2.drawImage(src, 0, 0); o2.globalCompositeOperation = 'saturation'; o2.fillStyle = '#000'; o2.fillRect(0, 0, W, H); o2.globalCompositeOperation = 'source-over'; }
+        if (this.bg === 'image' && this.bgImg) { const s = Math.max(W / this.bgImg.width, H / this.bgImg.height); o2.drawImage(this.bgImg, (W - this.bgImg.width * s) / 2, (H - this.bgImg.height * s) / 2, this.bgImg.width * s, this.bgImg.height * s); }
+      });
+      ed.setBase(out, { noHistory: true });
+    } finally { b.close(); }
   },
 };
 

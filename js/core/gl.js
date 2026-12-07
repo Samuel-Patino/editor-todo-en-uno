@@ -53,7 +53,7 @@ const FS = `#version 300 es
 precision highp float;
 in vec2 v_uv; in vec2 v_loc; in vec2 v_g;
 uniform sampler2D u_tex; uniform sampler2D u_lut; uniform sampler2D u_disp; uniform sampler2D u_mask;
-uniform vec2 u_texSize; uniform vec2 u_fullSize;
+uniform vec2 u_texSize; uniform vec2 u_fullSize; uniform vec2 u_dispScale;
 uniform int u_flags;
 uniform float u_a[20];
 uniform vec3 u_hsl[8];
@@ -85,7 +85,7 @@ vec4 lodS(vec2 uv, float px){ return textureLod(u_tex, uv, log2(max(1.0, px * ma
 void main(){
   vec2 uv = v_uv;
   float E = u_eff; float t = u_time;
-  if((u_flags & 1)!=0) uv += texture(u_disp, v_loc).rg;
+  if((u_flags & 1)!=0) uv += texture(u_disp, v_g).rg * u_dispScale;
   // ----- efectos de coordenadas
   if(u_effect==3){ float band=floor(v_g.y*28.0)+floor(t*9.0)*13.0; if(hash(vec2(band,floor(t*11.0)))>1.0-0.4*E) uv.x += (hash(vec2(band,7.0))-0.5)*0.14*E; }
   if(u_effect==4){ vec2 b = vec2(2.0+E*0.05*maxDim())/u_fullSize; vec2 c=(floor(v_g/b)+0.5)*b; uv = v_uv + (c - v_g); }
@@ -318,9 +318,19 @@ export function curvesLUT(c) {
   return lut;
 }
 
+export const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent)) || /[?&]ios(&|$)/.test(location.search);
+/** Tamaño máximo de bloque para procesar a resolución completa sin agotar la memoria (iPhone es muy limitado) */
+export const TILE_MAX = IS_IOS ? 2048 : 8192;
+
 export class GLRenderer {
   constructor(canvasEl) {
     this.canvas = canvasEl || document.createElement('canvas');
+    this.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.lost = true; });
+    this.canvas.addEventListener('webglcontextrestored', () => { this.lost = false; this._init(); this.onRestore && this.onRestore(); });
+    this._init();
+  }
+  isLost() { return this.lost || this.gl.isContextLost(); }
+  _init() {
     const gl = this.canvas.getContext('webgl2', { premultipliedAlpha: false, preserveDrawingBuffer: true, alpha: true, antialias: false });
     if (!gl) throw new Error('Tu navegador no soporta WebGL2');
     this.gl = gl;
@@ -425,6 +435,7 @@ export class GLRenderer {
     gl.uniform2f(u.u_texSize, tex.w, tex.h);
     const fs = o.fullSize || [dst.w, dst.h];
     gl.uniform2f(u.u_fullSize, fs[0], fs[1]);
+    gl.uniform2fv(u.u_dispScale, o.dispScale || [1, 1]);
     const a = o.adj || defaultAdj();
     let flags = 0;
     if (o.disp && this.tex.disp) { flags |= 1; gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.tex.disp.t); gl.uniform1i(u.u_disp, 2); }
@@ -475,6 +486,10 @@ export class GLRenderer {
   }
   /** Devuelve un canvas 2D con el resultado del filtro: 'gauss' (sigma) o 'bilateral' (radio, rango) */
   filterCanvas(src, kind, a, b = 0.1) {
+    if (Math.max(src.width, src.height) > TILE_MAX) {
+      const margin = Math.ceil(kind === 'gauss' ? a * 3.5 : a * 1.5) + 4;
+      return tiled(src, margin, (tile) => this.filterCanvas(tile, kind, a, b));
+    }
     const gl = this.gl, w = src.width, h = src.height;
     const t = this.upload('__fx', src);
     if (kind === 'gauss') {
@@ -500,44 +515,65 @@ export class GLRenderer {
 }
 
 let shared;
-/** Renderizador compartido para tareas fuera de pantalla (exportar, filtros) */
-export function sharedRenderer() { if (!shared) shared = new GLRenderer(); return shared; }
+/** Renderizador compartido para tareas fuera de pantalla (exportar, filtros). Se recrea si iOS lo descarta. */
+export function sharedRenderer() { if (!shared || shared.isLost()) shared = new GLRenderer(); return shared; }
+
+/** Libera de inmediato la memoria de un canvas (Safari no la libera hasta el GC) */
+export function releaseCanvas(c) { if (c && c.width) { c.width = 0; c.height = 0; } }
+
+/** Procesa un canvas grande por bloques con margen: fn(tile) → canvas del mismo tamaño que tile */
+export function tiled(src, margin, fn, max = TILE_MAX) {
+  const W = src.width, H = src.height;
+  const out = document.createElement('canvas'); out.width = W; out.height = H;
+  const octx = out.getContext('2d');
+  const T = Math.max(256, max - 2 * margin);
+  for (let y = 0; y < H; y += T) for (let x = 0; x < W; x += T) {
+    const sx = Math.max(0, x - margin), sy = Math.max(0, y - margin);
+    const tw = Math.min(W, x + T + margin) - sx, th = Math.min(H, y + T + margin) - sy;
+    const tile = document.createElement('canvas'); tile.width = tw; tile.height = th;
+    tile.getContext('2d').drawImage(src, sx, sy, tw, th, 0, 0, tw, th);
+    const res = fn(tile, sx, sy);
+    const cw = Math.min(T, W - x), ch = Math.min(T, H - y);
+    octx.drawImage(res, x - sx, y - sy, cw, ch, x, y, cw, ch);
+    if (res !== tile) releaseCanvas(res);
+    releaseCanvas(tile);
+  }
+  return out;
+}
 
 /**
- * Renderiza una imagen completa a resolución nativa, por teselas si excede el tamaño máximo de textura.
- * render(r, tex, frame, fullSize) dibuja una tesela; devuelve canvas 2D del tamaño completo.
+ * Renderiza una imagen completa a resolución nativa. En iPhone (o si excede la textura máxima) lo hace por bloques.
+ * opts.frame0/full0: posición de src dentro de una imagen mayor (para efectos que dependen de la posición).
  */
 export function renderFull(src, opts) {
   const r = sharedRenderer();
   const W = src.width, H = src.height;
-  const out = document.createElement('canvas'); out.width = W; out.height = H;
-  const octx = out.getContext('2d');
+  const F0 = opts.frame0 || [0, 0, 1, 1], full = opts.full0 || [W, H];
   if (opts.lutData) r.uploadLUT(opts.lutData);
   if (opts.dispField) r.uploadDisp(opts.dispField);
   const mips = opts.mips;
-  const max = Math.min(r.maxTex, 8192);
+  const max = Math.min(r.maxTex, TILE_MAX);
   if (W <= max && H <= max) {
+    const out = document.createElement('canvas'); out.width = W; out.height = H;
     const t = r.upload('__full', src, { mips });
     r.resize(W, H); r.clear();
-    r.draw({ ...opts, tex: t, fullSize: [W, H] });
-    octx.drawImage(r.canvas, 0, 0);
+    r.draw({ ...opts, tex: t, fullSize: full, frame: F0 });
+    out.getContext('2d').drawImage(r.canvas, 0, 0);
     r.free('__full');
     return out;
   }
-  // teselado con margen
-  const M = 96, T = max - 2 * M;
-  for (let y = 0; y < H; y += T) for (let x = 0; x < W; x += T) {
-    const sx = Math.max(0, x - M), sy = Math.max(0, y - M);
-    const ex = Math.min(W, x + T + M), ey = Math.min(H, y + T + M);
-    const tw = ex - sx, th = ey - sy;
-    const tile = document.createElement('canvas'); tile.width = tw; tile.height = th;
-    tile.getContext('2d').drawImage(src, sx, sy, tw, th, 0, 0, tw, th);
+  const big = Math.max(W, H);
+  const M = Math.ceil(Math.max(96, big * (opts.dispField ? 0.07 : 0.04)));
+  const out = tiled(src, M, (tile, sx, sy) => {
+    const tw = tile.width, th = tile.height;
     const t = r.upload('__full', tile, { mips });
     r.resize(tw, th); r.clear();
-    r.draw({ ...opts, disp: false, tex: t, fullSize: [W, H], frame: [sx / W, sy / H, tw / W, th / H] });
-    const cw = Math.min(T, W - x), ch = Math.min(T, H - y);
-    octx.drawImage(r.canvas, x - sx, y - sy, cw, ch, x, y, cw, ch);
-  }
+    const fr = [F0[0] + (sx / W) * F0[2], F0[1] + (sy / H) * F0[3], (tw / W) * F0[2], (th / H) * F0[3]];
+    r.draw({ ...opts, tex: t, fullSize: full, frame: fr, dispScale: [W / tw, H / th] });
+    const c = document.createElement('canvas'); c.width = tw; c.height = th;
+    c.getContext('2d').drawImage(r.canvas, 0, 0);
+    return c;
+  }, max);
   r.free('__full');
   return out;
 }

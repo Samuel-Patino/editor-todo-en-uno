@@ -1,5 +1,6 @@
 // Editor Todo en Uno — arranque, pantalla de inicio y navegación.
-import { h, toast, pickFiles, modal } from './core/ui.js';
+import { h, toast, pickFiles, modal, choose } from './core/ui.js';
+import { loadSession, clearSession } from './core/session.js';
 import { icon } from './core/icons.js';
 
 const app = document.getElementById('app');
@@ -134,4 +135,25 @@ if ('launchQueue' in window) {
 }
 
 goHome();
+checkRecovery();
+
+/** Si la app se cerró en medio de una edición, ofrecer continuarla */
+async function checkRecovery() {
+  const sess = await loadSession('photo');
+  if (!sess || !sess.base) return;
+  if (Date.now() - (sess.time || 0) > 14 * 864e5) { clearSession('photo'); return; }
+  const mins = Math.round((Date.now() - sess.time) / 60000);
+  const when = mins < 1 ? 'hace un momento' : mins < 60 ? `hace ${mins} min` : mins < 1440 ? `hace ${Math.round(mins / 60)} h` : `hace ${Math.round(mins / 1440)} días`;
+  const r = await choose(`Estabas editando una foto (${sess.name}, ${when}). ¿Quieres seguir editándola?`, [
+    { id: 'go', label: 'Seguir editando foto no guardada', desc: `${sess.w}×${sess.h} px · se recupera tal como la dejaste`, icon: 'photo' },
+    { id: 'drop', label: 'Descartar', desc: 'Se borrará la edición guardada', icon: 'trash' },
+  ]);
+  if (r === 'drop') { clearSession('photo'); return; }
+  if (r !== 'go') return;
+  const { PhotoEditor } = await import('./photo/editor.js');
+  const v = h('div', { class: 'view' });
+  const ed = new PhotoEditor(v, { onExit: () => { history.back(); goHome(); } });
+  show(v, ed); pushNav();
+  await ed.restoreSession(sess);
+}
 window.__eto = { openPhoto, openVideo, openCollage, openBatch, current: () => current && current.instance };
