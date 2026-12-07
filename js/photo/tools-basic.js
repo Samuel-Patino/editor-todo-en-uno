@@ -245,36 +245,43 @@ const adjSingles = ADJ_ITEMS.map(([k, label, ic, min = -100]) => ({
   },
 }));
 
-const smartFixTool = {
-  id: 'smartfix', label: 'Arreglo inteligente', icon: 'magic', inline: true,
+const smartTool = {
+  id: 'smartfix', label: 'Auto', icon: 'magic', inline: true,
+  reset(ed) { ed.state.boost.smart = 0; ed.setActionSlider(this.param(ed)); ed.requestRender(); },
+  param(ed) { return { label: 'Auto', min: 0, max: 100, def: 100, get: () => ed.state.boost.smart, set: (v) => { ed.state.boost.smart = v; ed.requestRender(); } }; },
   open(ed, panel) {
-    const a = autoAdjust(analyze(ed.basePrev));
-    let k = 100;
-    const set = (v) => { k = v; ed.state.adj = addAdj(ed.toolSnap.adj, a, v / 100); ed.requestRender(); };
     panel.append(ed.subRow('adjust', this.id));
-    ed.setActionSlider({ label: 'Auto', min: 0, max: 100, def: 100, get: () => k, set });
-    set(100);
+    ed.state.boost ||= { smart: 0, enhance: 0, flash: 0 };
+    // al tocarlo se aplica una sola vez (no se acumula); deshacer/⊘ lo quitan
+    if (!ed.state.boost.smart && !ed._reopening) ed.state.boost.smart = 100;
+    ed.setActionSlider(this.param(ed));
+    ed.requestRender();
   },
 };
 const enhanceTool = {
   id: 'enhance', label: 'Mejorar calidad', icon: 'enhance', inline: true,
+  reset(ed) { ed.state.boost.enhance = 0; ed.setActionSlider(this.param(ed)); ed.requestRender(); },
+  param(ed) { return { label: 'Mejorar', min: 0, max: 100, def: 70, get: () => ed.state.boost.enhance, set: (v) => { ed.state.boost.enhance = v; ed.requestRender(); } }; },
   open(ed, panel) {
-    const base = { sharpen: 0.3, clarity: 0.2, denoise: 0.3, dehaze: 0.05, vibrance: 0.05 };
-    let k = 70;
-    const set = (v) => { k = v; ed.state.adj = addAdj(ed.toolSnap.adj, base, v / 100); ed.requestRender(); };
-    panel.append(ed.subRow('adjust', this.id), h('div', { class: 'hint' }, 'Nitidez, claridad y menos ruido, sin cambiar la resolución. Súper-resolución IA: próximamente.'));
-    ed.setActionSlider({ label: 'Mejorar', min: 0, max: 100, def: 70, get: () => k, set });
-    set(70);
+    panel.append(ed.subRow('adjust', this.id), h('div', { class: 'hint' }, 'Nitidez, claridad y menos ruido, sin cambiar la resolución.'));
+    ed.state.boost ||= { smart: 0, enhance: 0, flash: 0 };
+    // al tocarlo se aplica una sola vez (no se acumula); deshacer/⊘ lo quitan
+    if (!ed.state.boost.enhance && !ed._reopening) ed.state.boost.enhance = 70;
+    ed.setActionSlider(this.param(ed));
+    ed.requestRender();
   },
 };
 const flashTool = {
   id: 'flash', label: 'Flash', icon: 'flash', inline: true,
+  reset(ed) { ed.state.boost.flash = 0; ed.setActionSlider(this.param(ed)); ed.requestRender(); },
+  param(ed) { return { label: 'Flash', min: 0, max: 100, def: 50, get: () => ed.state.boost.flash, set: (v) => { ed.state.boost.flash = v; ed.requestRender(); } }; },
   open(ed, panel) {
-    let k = 50;
-    const set = (v) => { k = v; ed.state.adj = addAdj(ed.toolSnap.adj, { exposure: 0.12, shadows: 0.55, highlights: -0.2, vibrance: 0.1, clarity: 0.05 }, v / 100); ed.requestRender(); };
     panel.append(ed.subRow('adjust', this.id));
-    ed.setActionSlider({ label: 'Flash', min: 0, max: 100, def: 50, get: () => k, set });
-    set(50);
+    ed.state.boost ||= { smart: 0, enhance: 0, flash: 0 };
+    // al tocarlo se aplica una sola vez (no se acumula); deshacer/⊘ lo quitan
+    if (!ed.state.boost.flash && !ed._reopening) ed.state.boost.flash = 50;
+    ed.setActionSlider(this.param(ed));
+    ed.requestRender();
   },
 };
 
@@ -528,5 +535,5 @@ const selectTool = {
   open(ed, panel) { panel.append(soonBox('Próximamente: selecciona sujeto, cielo o fondo con IA para aplicar ajustes sólo a esa zona. De momento puedes usar los pinceles de Retoques › Pincel.')); },
 };
 
-export const basicTools = [autoTool, templatesTool, filtersTool, ...adjSingles, smartFixTool, enhanceTool, flashTool, hslTool, curvesTool, cropTool, effectsTool, framesTool, canvasTool, selectTool];
+export const basicTools = [autoTool, templatesTool, filtersTool, ...adjSingles, smartTool, enhanceTool, flashTool, hslTool, curvesTool, cropTool, effectsTool, framesTool, canvasTool, selectTool];
 export { icon };

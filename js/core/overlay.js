@@ -113,8 +113,13 @@ export function drawObj(ctx, o, W, H, t = null) {
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.fillText(o.emoji, 0, sz.h * 0.04);
   } else if (o.type === 'image') {
+    if (o.blend && o.blend !== 'normal') ctx.globalCompositeOperation = o.blend;
     if (o.flip) ctx.scale(-1, 1);
-    ctx.drawImage(o.img, -sz.w / 2, -sz.h / 2, sz.w, sz.h);
+    if (o.flipV) ctx.scale(1, -1);
+    const pic = decoratedImage(o);
+    const k = sz.w / o.img.width, pad = pic.pad * k;
+    if (o.mesh) drawMesh(ctx, pic.c, -sz.w / 2 - pad, -sz.h / 2 - pad, sz.w + 2 * pad, sz.h + 2 * pad, o.mesh, pic.pad / (o.img.width + 2 * pic.pad), pic.pad / (o.img.height + 2 * pic.pad));
+    else ctx.drawImage(pic.c, -sz.w / 2 - pad, -sz.h / 2 - pad, sz.w + 2 * pad, sz.h + 2 * pad);
   }
   ctx.restore();
 }
@@ -271,3 +276,86 @@ export const STICKERS = {
   'Gestos': '👍 👎 👏 🙌 🤝 ✌️ 🤞 🤟 🤘 👌 👋 💪 🙏 👀 💯 ✅ ❌ ⚠️ ❓ ❗'.split(' '),
   'Clima': '☀️ 🌤️ ⛅ 🌧️ ⛈️ 🌈 🌙 ⭐ ☁️ 🌪️ 💧 🌸 🍂 🍁 🌻 🌿'.split(' '),
 };
+
+// ---------- Imagen superpuesta: máscara de forma, contorno y deformación (proyección / reshape)
+/** Devuelve {c: canvas, pad: px de margen} con máscara y contorno aplicados (en caché) */
+export function decoratedImage(o) {
+  const key = (o._ver || 0) + '|' + JSON.stringify(o.mask || null) + '|' + JSON.stringify(o.stroke || null);
+  if (o._dec && o._decKey === key && o._decImg === o.img) return o._dec;
+  let c = o.img, pad = 0;
+  const W = c.width, H = c.height;
+  const m = o.mask;
+  if (m && m.type && m.type !== 'none') {
+    const out = document.createElement('canvas'); out.width = W; out.height = H;
+    const x = out.getContext('2d');
+    x.drawImage(c, 0, 0);
+    const mk = document.createElement('canvas'); mk.width = W; mk.height = H;
+    const mx = mk.getContext('2d'), f = (m.feather ?? 0.05) * Math.min(W, H);
+    const cx = (m.cx ?? 0.5) * W, cy = (m.cy ?? 0.5) * H, rw = (m.w ?? 0.8) * W / 2, rh = (m.h ?? 0.8) * H / 2;
+    if (m.type === 'linear' || m.type === 'radial') {
+      const g = m.type === 'linear' ? mx.createLinearGradient(0, cy - rh, 0, cy + rh) : mx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(rw, rh));
+      if (m.type === 'linear') { g.addColorStop(0, '#fff'); g.addColorStop(1, 'rgba(255,255,255,0)'); }
+      else { g.addColorStop(Math.max(0, 1 - (m.feather ?? 0.3) * 2), '#fff'); g.addColorStop(1, 'rgba(255,255,255,0)'); }
+      mx.fillStyle = g; mx.fillRect(0, 0, W, H);
+    } else {
+      const off = W + H + 100;
+      mx.shadowColor = '#fff'; mx.shadowBlur = f; mx.shadowOffsetX = off; mx.fillStyle = '#fff';
+      mx.translate(-off, 0); mx.beginPath();
+      if (m.type === 'circle') mx.ellipse(cx, cy, rw, rh, 0, 0, Math.PI * 2);
+      else if (m.type === 'rect') { const r = Math.min(rw, rh) * (m.round ?? 0.15); mx.roundRect ? mx.roundRect(cx - rw, cy - rh, rw * 2, rh * 2, r) : mx.rect(cx - rw, cy - rh, rw * 2, rh * 2); }
+      else if (m.type === 'heart') { const s2 = Math.min(rw, rh); mx.moveTo(cx, cy + s2 * 0.9); mx.bezierCurveTo(cx - s2 * 1.6, cy - s2 * 0.1, cx - s2 * 0.6, cy - s2 * 1.2, cx, cy - s2 * 0.45); mx.bezierCurveTo(cx + s2 * 0.6, cy - s2 * 1.2, cx + s2 * 1.6, cy - s2 * 0.1, cx, cy + s2 * 0.9); }
+      mx.fill();
+    }
+    x.globalCompositeOperation = m.invert ? 'destination-out' : 'destination-in';
+    x.drawImage(mk, 0, 0);
+    mk.width = 0;
+    c = out;
+  }
+  const st = o.stroke;
+  if (st && st.width > 0) {
+    const s2 = Math.max(1, Math.round(st.width * Math.min(W, H)));
+    pad = s2 + 2;
+    const out = document.createElement('canvas'); out.width = W + 2 * pad; out.height = H + 2 * pad;
+    const x = out.getContext('2d');
+    const n = 24;
+    for (let i = 0; i < n; i++) { const a = (i / n) * Math.PI * 2; x.drawImage(c, pad + Math.cos(a) * s2, pad + Math.sin(a) * s2); }
+    x.globalCompositeOperation = 'source-in'; x.fillStyle = st.color || '#ffffff'; x.fillRect(0, 0, out.width, out.height);
+    x.globalCompositeOperation = 'source-over'; x.drawImage(c, pad, pad);
+    c = out;
+  }
+  o._dec = { c, pad }; o._decKey = key; o._decImg = o.img;
+  return o._dec;
+}
+
+/** Posición deformada de (u,v)∈[0,1]² según la malla de control (n×n puntos en coords locales -0.5..0.5) */
+export function meshPoint(mesh, u, v) {
+  const n = mesh.n, P = mesh.pts, gu = u * (n - 1), gv = v * (n - 1);
+  const i = Math.min(n - 2, Math.floor(gu)), j = Math.min(n - 2, Math.floor(gv)), fu = gu - i, fv = gv - j;
+  const a = P[j * n + i], b = P[j * n + i + 1], c = P[(j + 1) * n + i], d = P[(j + 1) * n + i + 1];
+  return [(a[0] * (1 - fu) + b[0] * fu) * (1 - fv) + (c[0] * (1 - fu) + d[0] * fu) * fv, (a[1] * (1 - fu) + b[1] * fu) * (1 - fv) + (c[1] * (1 - fu) + d[1] * fu) * fv];
+}
+export function identityMesh(n) { const pts = []; for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) pts.push([i / (n - 1) - 0.5, j / (n - 1) - 0.5]); return { n, pts }; }
+
+/** Dibuja la imagen deformada por la malla (triángulos afines con recorte) */
+function drawMesh(ctx, img, X, Y, W, H, mesh, padU, padV) {
+  const S = 10, iw = img.width, ih = img.height;
+  // la malla describe el contenido (sin margen de contorno): ajustar u,v
+  const map = (u, v) => { const uu = (u - padU) / (1 - 2 * padU), vv = (v - padV) / (1 - 2 * padV); const [lx, ly] = meshPoint(mesh, Math.min(1, Math.max(0, uu)), Math.min(1, Math.max(0, vv))); const ex = (uu < 0 ? uu : uu > 1 ? uu - 1 : 0), ey = (vv < 0 ? vv : vv > 1 ? vv - 1 : 0); return [X + W / 2 + (lx + ex) * (W * (1 - 2 * padU)), Y + H / 2 + (ly + ey) * (H * (1 - 2 * padV))]; };
+  const tri = (s0, s1, s2, d0, d1, d2) => {
+    // afín que lleva s* (px de img) → d* (px destino)
+    const [x0, y0] = s0, [x1, y1] = s1, [x2, y2] = s2, [u0, v0] = d0, [u1, v1] = d1, [u2, v2] = d2;
+    const den = x0 * (y1 - y2) + x1 * (y2 - y0) + x2 * (y0 - y1); if (Math.abs(den) < 1e-9) return;
+    const a = (u0 * (y1 - y2) + u1 * (y2 - y0) + u2 * (y0 - y1)) / den, b = (u0 * (x2 - x1) + u1 * (x0 - x2) + u2 * (x1 - x0)) / den, c = (u0 * (x1 * y2 - x2 * y1) + u1 * (x2 * y0 - x0 * y2) + u2 * (x0 * y1 - x1 * y0)) / den;
+    const d = (v0 * (y1 - y2) + v1 * (y2 - y0) + v2 * (y0 - y1)) / den, e = (v0 * (x2 - x1) + v1 * (x0 - x2) + v2 * (x1 - x0)) / den, f = (v0 * (x1 * y2 - x2 * y1) + v1 * (x2 * y0 - x0 * y2) + v2 * (x0 * y1 - x1 * y0)) / den;
+    const cx = (u0 + u1 + u2) / 3, cy = (v0 + v1 + v2) / 3, grow = (p) => [p[0] + (p[0] - cx) * 0.02 + Math.sign(p[0] - cx) * 0.6, p[1] + (p[1] - cy) * 0.02 + Math.sign(p[1] - cy) * 0.6];
+    const g0 = grow(d0), g1 = grow(d1), g2 = grow(d2);
+    ctx.save(); ctx.beginPath(); ctx.moveTo(g0[0], g0[1]); ctx.lineTo(g1[0], g1[1]); ctx.lineTo(g2[0], g2[1]); ctx.closePath(); ctx.clip();
+    ctx.transform(a, d, b, e, c, f); ctx.drawImage(img, 0, 0); ctx.restore();
+  };
+  for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
+    const u0 = i / S, u1 = (i + 1) / S, v0 = j / S, v1 = (j + 1) / S;
+    const s00 = [u0 * iw, v0 * ih], s10 = [u1 * iw, v0 * ih], s01 = [u0 * iw, v1 * ih], s11 = [u1 * iw, v1 * ih];
+    const d00 = map(u0, v0), d10 = map(u1, v0), d01 = map(u0, v1), d11 = map(u1, v1);
+    tri(s00, s10, s01, d00, d10, d01); tri(s10, s11, s01, d10, d11, d01);
+  }
+}

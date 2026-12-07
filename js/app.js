@@ -1,6 +1,7 @@
 // Editor Todo en Uno — arranque, pantalla de inicio y navegación.
 import { h, toast, pickFiles, modal, choose } from './core/ui.js';
 import { loadSession, clearSession } from './core/session.js';
+import { listRecents, addRecent, removeRecent, getRecent, ago } from './core/recents.js';
 import { icon } from './core/icons.js';
 
 const app = document.getElementById('app');
@@ -45,6 +46,7 @@ function home() {
       card('', 'photo', 'Foto', 'Retoque, belleza, IA', () => openPhoto()),
       card('', 'collage', 'Collage', 'Distribuciones y modo libre', () => openCollage()),
     ),
+    h('div', { id: 'recents' }),
     h('div', { class: 'sec-title' }, 'Herramientas rápidas'),
     h('div', { class: 'quick' },
       quick('cutout', 'Quitar fondo', () => openPhoto(null, 'cutout')),
@@ -71,6 +73,36 @@ function home() {
   return v;
 }
 
+async function renderRecents() {
+  const box = document.getElementById('recents');
+  if (!box) return;
+  const list = await listRecents();
+  box.innerHTML = '';
+  if (!list.length) return;
+  const row = h('div', { class: 'recents' });
+  for (const r of list) {
+    const url = r.thumb ? URL.createObjectURL(r.thumb) : '';
+    const del = h('button', { class: 'rec-del', title: 'Quitar de recientes', onclick: async (e) => { e.stopPropagation(); await removeRecent(r.id); renderRecents(); } }, '×');
+    row.append(h('button', { class: 'rec', onclick: () => openRecent(r.id) },
+      h('div', { class: 'rec-th', style: { backgroundImage: url ? `url(${url})` : '' } }, r.kind === 'video' ? h('span', { class: 'rec-badge' }, '▶') : null, del),
+      h('span', { class: 'rec-name' }, r.name), h('span', { class: 'rec-time' }, ago(r.time))));
+  }
+  box.append(h('div', { class: 'sec-title' }, 'Recientes'), row);
+}
+async function openRecent(id) {
+  const r = await getRecent(id);
+  if (!r) return renderRecents();
+  if (!r.file) return toast('Este video es demasiado grande para guardarlo en recientes. Ábrelo de nuevo desde Video.', 4000);
+  const file = r.file instanceof File ? r.file : new File([r.file], r.name, { type: r.type });
+  if (r.kind === 'photo') {
+    // si es la foto que estabas editando, continuar la edición
+    const sess = await loadSession('photo');
+    if (sess && sess.recentId === id) return resumeSession(sess);
+    return openPhoto(file);
+  }
+  return openVideoFiles([file]);
+}
+
 function renderInstall() {
   const box = document.getElementById('install-box');
   if (!box) return;
@@ -90,6 +122,7 @@ function goHome() {
   const v = home();
   show(v, null);
   renderInstall();
+  renderRecents();
 }
 function pushNav() { history.pushState({ editor: true }, ''); }
 window.addEventListener('popstate', () => {
@@ -102,12 +135,18 @@ async function openPhoto(file, tool) {
   const v = h('div', { class: 'view' });
   const ed = new PhotoEditor(v, { onExit: () => { history.back(); goHome(); } });
   show(v, ed); pushNav();
+  addRecent(file, 'photo').then((id) => { ed.recentId = id; });
   await ed.load(file);
   if (tool) ed.openTool(tool);
 }
 async function openVideo() {
   const files = await pickFiles({ accept: 'video/*,image/*', multiple: true });
   if (!files.length) return;
+  return openVideoFiles(files);
+}
+async function openVideoFiles(files) {
+  const firstVideo = files.find((f) => f.type.startsWith('video'));
+  if (firstVideo) addRecent(firstVideo, 'video');
   const { VideoEditor } = await import('./video/editor.js');
   const v = h('div', { class: 'view' });
   const ed = new VideoEditor(v, { onExit: () => { history.back(); goHome(); } });
@@ -165,9 +204,13 @@ async function checkRecovery() {
   ]);
   if (r === 'drop') { clearSession('photo'); return; }
   if (r !== 'go') return;
+  return resumeSession(sess);
+}
+async function resumeSession(sess) {
   const { PhotoEditor } = await import('./photo/editor.js');
   const v = h('div', { class: 'view' });
   const ed = new PhotoEditor(v, { onExit: () => { history.back(); goHome(); } });
+  ed.recentId = sess.recentId;
   show(v, ed); pushNav();
   await ed.restoreSession(sess);
 }

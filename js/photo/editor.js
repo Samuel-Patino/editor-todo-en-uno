@@ -6,9 +6,10 @@ import { Snap, PIXEL_BUDGET } from './snap.js';
 import { saveSession, clearSession, serializeState, deserializeState } from '../core/session.js';
 import { getFilter, aspectValue } from '../core/presets.js';
 import { OverlayController, drawObj } from '../core/overlay.js';
-import { basicTools, ADJ_ITEMS } from './tools-basic.js';
+import { basicTools, ADJ_ITEMS, analyze, autoAdjust } from './tools-basic.js';
 import { beautyTools } from './tools-beauty.js';
 import { objectTools } from './tools-objects.js';
+import { overlayTool } from './tools-overlay.js';
 
 const PREV_MAX = 2048;
 
@@ -16,13 +17,17 @@ export function defaultState() {
   return {
     adj: defaultAdj(), filter: { id: 'none', amount: 1 }, effect: { id: 0, amount: 0.5 }, curves: defaultCurves(),
     frame: { id: 'none', color: '#ffffff', size: 0.04 }, canvas: { aspect: null, bg: 'color', color: '#ffffff', margin: 0, image: null },
-    overlays: [],
+    overlays: [], boost: { smart: 0, enhance: 0, flash: 0 },
   };
 }
+export const BOOSTS = {
+  enhance: { sharpen: 0.3, clarity: 0.2, denoise: 0.3, dehaze: 0.05, vibrance: 0.05 },
+  flash: { exposure: 0.12, shadows: 0.55, highlights: -0.2, vibrance: 0.1, clarity: 0.05 },
+};
 export function cloneState(s) {
   const c = { ...s };
   c.adj = structuredClone(s.adj); c.filter = { ...s.filter }; c.effect = { ...s.effect }; c.curves = structuredClone(s.curves);
-  c.frame = { ...s.frame }; c.canvas = { ...s.canvas };
+  c.frame = { ...s.frame }; c.canvas = { ...s.canvas }; c.boost = { smart: 0, enhance: 0, flash: 0, ...s.boost };
   c.overlays = s.overlays.map((o) => ({ ...o, paths: o.paths ? o.paths.map((p) => ({ ...p, pts: p.pts.slice() })) : undefined }));
   return c;
 }
@@ -35,7 +40,8 @@ export class PhotoEditor {
     this.tool = null; this.toolSrc = null; this.disp = null; this.pointerTool = null;
     this.view = { z: 1, tx: 0, ty: 0 };
     this.pointers = new Map();
-    this.tools = [...basicTools, ...beautyTools, ...objectTools];
+    this.tools = [...basicTools, ...beautyTools, ...objectTools, overlayTool];
+    this.autoFn = (c) => autoAdjust(analyze(c));
     this.buildUI();
     this.ov = new OverlayController({
       getObjects: () => this.state.overlays,
@@ -91,12 +97,13 @@ export class PhotoEditor {
     this.root.append(this.topbar, this.wrap, this.bottom);
     this.showMainTabs();
 
-    const ov = this.ovC;
-    ov.addEventListener('pointerdown', (e) => this.onPointer('down', e));
-    ov.addEventListener('pointermove', (e) => this.onPointer('move', e));
-    ov.addEventListener('pointerup', (e) => this.onPointer('up', e));
-    ov.addEventListener('pointercancel', (e) => this.onPointer('up', e));
-    ov.addEventListener('pointerleave', () => { this.hover = null; this.requestRender(); });
+    // gestos en toda la zona de la foto (no sólo sobre la imagen)
+    const W = this.wrap, skip = (e) => e.target.closest && e.target.closest('.merge-btn');
+    W.addEventListener('pointerdown', (e) => { if (!skip(e)) this.onPointer('down', e); });
+    W.addEventListener('pointermove', (e) => this.onPointer('move', e));
+    W.addEventListener('pointerup', (e) => this.onPointer('up', e));
+    W.addEventListener('pointercancel', (e) => this.onPointer('up', e));
+    W.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') { this.hover = null; this.requestRender(); } });
     this.wrap.addEventListener('wheel', (e) => { e.preventDefault(); this.zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
   }
 
@@ -104,7 +111,7 @@ export class PhotoEditor {
     return [
       { id: 'auto', label: 'Retoque IA' }, { id: 'templates', label: 'Plantillas' }, { id: 'g:beauty', label: 'Retoques' },
       { id: 'filters', label: 'Filtros' }, { id: 'g:adjust', label: 'Ajustes' }, { id: 'g:remove', label: 'Remover' },
-      { id: 'effects', label: 'Efectos' }, { id: 'g:create', label: 'Texto y más' }, { id: 'g:ai', label: 'IA' },
+      { id: 'effects', label: 'Efectos' }, { id: 'overlay', label: 'Superposición' }, { id: 'g:create', label: 'Texto y más' }, { id: 'g:ai', label: 'IA' },
       { id: 'g:layout', label: 'Marcos y lienzo' },
     ];
   }
@@ -141,7 +148,7 @@ export class PhotoEditor {
       if (it.id === activeId) act = b;
       sub.append(b);
     }
-    if (act) requestAnimationFrame(() => { sub.scrollLeft = act.offsetLeft - sub.clientWidth / 2 + act.clientWidth / 2; });
+    this.glide(sub, 'sub:' + group, act);
     return sub;
   }
   /** Pestañas de texto inferiores */
@@ -151,9 +158,22 @@ export class PhotoEditor {
       const on = t.id === activeTab;
       const b = h('button', { class: 'ttab' + (on ? ' on' : ''), onclick: () => this.onMainTab(t.id) }, t.label);
       main.append(b);
-      if (on) requestAnimationFrame(() => { main.scrollLeft = b.offsetLeft - main.clientWidth / 2 + b.clientWidth / 2; });
+      if (on) main._act = b;
     }
+    this.glide(main, 'main', main._act);
     return main;
+  }
+  /** Conserva la posición de una fila al redibujarla y la desliza suavemente hasta el elemento activo */
+  glide(row, key, act) {
+    this._scrolls ||= {};
+    row.addEventListener('scroll', () => { this._scrolls[key] = row.scrollLeft; }, { passive: true });
+    requestAnimationFrame(() => {
+      if (this._scrolls[key] != null) row.scrollLeft = this._scrolls[key];
+      if (act) {
+        const target = Math.max(0, act.offsetLeft - row.clientWidth / 2 + act.clientWidth / 2);
+        if (Math.abs(target - row.scrollLeft) > 2) row.scrollTo({ left: target, behavior: 'smooth' });
+      }
+    });
   }
   async onMainTab(id) {
     if (this.tool) { if (!this.tool.inline) return; await this.closeTool(true); }
@@ -212,12 +232,12 @@ export class PhotoEditor {
     return box;
   }
   /** Fila compacta de opciones con icono (modos de una herramienta). extraFor(id) añade un botón tras el activo. */
-  iconRow(items, active, onSelect, extraFor) {
+  iconRow(items, active, onSelect, extraFor, { repeat = false } = {}) {
     const row = h('div', { class: 'tabs subtools mini' });
     const render = (act) => {
       row.innerHTML = '';
       for (const it of items) {
-        row.append(h('button', { class: 'tab' + (it.id === act ? ' on' : ''), onclick: () => { if (it.id !== act) { render(it.id); onSelect(it.id); } } }, icon(it.icon), h('span', {}, it.label)));
+        row.append(h('button', { class: 'tab' + (it.id === act ? ' on' : ''), onclick: () => { if (it.id !== act || repeat) { render(it.id); onSelect(it.id); } } }, icon(it.icon), h('span', {}, it.label)));
         if (it.id === act && extraFor) { const x = extraFor(it.id); if (x) row.append(x); }
       }
     };
@@ -260,7 +280,7 @@ export class PhotoEditor {
         for (const o of st.overlays) drawObj(x, o, geo.SW, geo.SH);
         x.restore();
       }
-      st.adj = defaultAdj(); st.filter = { id: 'none', amount: 1 }; st.effect = { id: 0, amount: 0.5 }; st.curves = defaultCurves(); st.overlays = [];
+      st.adj = defaultAdj(); st.boost = { smart: 0, enhance: 0, flash: 0 }; st.filter = { id: 'none', amount: 1 }; st.effect = { id: 0, amount: 0.5 }; st.curves = defaultCurves(); st.overlays = [];
       this.ov.select(null);
       this.setBase(out, { label: 'Fusionar capas' });
       toast('Ajustes, filtros, textos y stickers fusionados en la imagen');
@@ -385,7 +405,7 @@ export class PhotoEditor {
       const snap = this.cur;
       const blob = await snap.encode();
       await saveSession('photo', {
-        name: this.file?.name || 'foto', type: this.origType, file: this.file, w: snap.w, h: snap.h, base: blob,
+        name: this.file?.name || 'foto', type: this.origType, file: this.file, recentId: this.recentId || null, w: snap.w, h: snap.h, base: blob,
         untouched: snap === this.origSnap && snap.ver === 0,
         state: await serializeState(this.tool ? this.toolSnap : this.state), time: Date.now(),
       });
@@ -460,10 +480,9 @@ export class PhotoEditor {
   }
   zoomAt(cx, cy, f) {
     const r = this.wrap.getBoundingClientRect();
-    const v = this.view, nz = clamp(v.z * f, 1, 8);
+    const v = this.view, nz = clamp(v.z * f, 0.25, 30);
     const px = cx - r.left - this.stageCss.x, py = cy - r.top - this.stageCss.y;
     v.tx = px - ((px - v.tx) * nz) / v.z; v.ty = py - ((py - v.ty) * nz) / v.z; v.z = nz;
-    if (nz === 1) { v.tx = 0; v.ty = 0; }
     this.applyView();
     clearTimeout(this._zt); this._zt = setTimeout(() => this.layout(), 150);
   }
@@ -479,38 +498,66 @@ export class PhotoEditor {
   }
 
   onPointer(kind, e) {
-    if (!this.base) return;
+    if (!this.base || !this.geo) return;
+    if (kind !== 'down' && !this.pointers.has(e.pointerId) && e.pointerType !== 'mouse') return;
     const p = this.toStage(e);
-    if (kind === 'down') { this.ovC.setPointerCapture(e.pointerId); this.pointers.set(e.pointerId, [e.clientX, e.clientY]); }
+    if (kind === 'down') { try { this.wrap.setPointerCapture(e.pointerId); } catch { /* */ } this.pointers.set(e.pointerId, [e.clientX, e.clientY]); }
     if (kind === 'move' && this.pointers.has(e.pointerId)) this.pointers.set(e.pointerId, [e.clientX, e.clientY]);
-    this.hover = p;
-    // gesto de 2 dedos → zoom/desplazar vista (salvo si hay una capa seleccionada)
-    if (this.pointers.size >= 2 && !(this.ov.sel && !this.pointerTool)) {
+    const objPinch = this.ov.sel && !this.pointerTool;
+    // ---- dos dedos: zoom y desplazamiento (la herramienta NO se aplica)
+    if (this.pointers.size >= 2 && !objPinch) {
+      this.hover = null;
+      if (this._pend) this._pend = null;
+      if (this._toolActive) { this._toolActive = false; this.pointerTool && this.pointerTool.cancel && this.pointerTool.cancel(); }
+      this._pan = null;
       const [a, b] = [...this.pointers.values()];
       const d = Math.hypot(b[0] - a[0], b[1] - a[1]), c = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-      if (kind === 'down' || !this.gesture) { this.gesture = { d, c }; this.pointerTool && this.pointerTool.cancel && this.pointerTool.cancel(); }
-      else {
+      if (!this.gesture) this.gesture = { d, c };
+      else if (kind === 'move') {
         this.zoomAt(c[0], c[1], d / this.gesture.d);
         this.view.tx += c[0] - this.gesture.c[0]; this.view.ty += c[1] - this.gesture.c[1];
-        if (this.view.z === 1) { this.view.tx = 0; this.view.ty = 0; }
         this.applyView();
         this.gesture = { d, c };
       }
-      if (kind === 'up') { this.pointers.delete(e.pointerId); if (this.pointers.size < 2) this.gesture = null; }
+      if (kind === 'up') this.pointers.delete(e.pointerId);
+      this.requestRender();
       return;
     }
-    if (kind === 'up') { this.pointers.delete(e.pointerId); if (this.pointers.size < 2) this.gesture = null; }
-    if (this.gesture) return;
-    if (this.pointerTool) { this.pointerTool[kind] && this.pointerTool[kind](p, e); this.requestRender(); return; }
+    if (kind === 'up') this.pointers.delete(e.pointerId);
+    if (this.gesture) { if (this.pointers.size === 0) this.gesture = null; return; }
+    if (e.pointerType === 'mouse' || kind !== 'up') this.hover = p;
+    // ---- con herramienta de pincel: esperar un instante para distinguir 1 dedo de un pellizco
+    if (this.pointerTool) {
+      const T = this.pointerTool;
+      if (kind === 'down') { this._pend = { p, e, x: e.clientX, y: e.clientY, t: performance.now() }; return; }
+      if (kind === 'move' && this._pend) {
+        const pd = this._pend;
+        if (Math.hypot(e.clientX - pd.x, e.clientY - pd.y) > 7 || performance.now() - pd.t > 90) { this._pend = null; this._toolActive = true; T.down && T.down(pd.p, pd.e); T.move && T.move(p, e); }
+        this.requestRender(); return;
+      }
+      if (kind === 'up' && this._pend) { const pd = this._pend; this._pend = null; T.down && T.down(pd.p, pd.e); T.up && T.up(p, e); this.requestRender(); return; }
+      if (this._toolActive || (kind === 'move' && e.pointerType === 'mouse')) {
+        if (kind !== 'move' || this._toolActive) T[kind] && T[kind](p, e);
+        if (kind === 'up') this._toolActive = false;
+      }
+      this.requestRender(); return;
+    }
+    // ---- sin herramienta: mover textos/stickers o desplazar la foto con un dedo
     if (kind === 'down') {
       const hit = this.ov.down(p.sx, p.sy, e, null, p.uiScale);
       if (!hit) {
         const now = performance.now();
-        if (this._lastTap && now - this._lastTap < 300 && this.view.z !== 1) this.resetView();
+        if (this._lastTap && now - this._lastTap < 300) { this.resetView(); this._lastTap = 0; return; }
         this._lastTap = now;
+        this._pan = { x: e.clientX, y: e.clientY, tx: this.view.tx, ty: this.view.ty };
       }
-    } else if (kind === 'move') this.ov.move(p.sx, p.sy, e);
-    else this.ov.up(p.sx, p.sy, e);
+    } else if (kind === 'move') {
+      if (this._pan) { this.view.tx = this._pan.tx + e.clientX - this._pan.x; this.view.ty = this._pan.ty + e.clientY - this._pan.y; this.applyView(); return; }
+      this.ov.move(p.sx, p.sy, e);
+    } else {
+      if (this._pan) { this._pan = null; return; }
+      this.ov.up(p.sx, p.sy, e);
+    }
     this.requestRender();
   }
 
@@ -521,7 +568,17 @@ export class PhotoEditor {
   }
   effectiveAdj(state = this.state) {
     const f = getFilter(state.filter.id);
-    return addAdj(state.adj, f.adj, state.filter.amount);
+    let a = addAdj(state.adj, f.adj, state.filter.amount);
+    const b = state.boost || {};
+    if (b.smart) a = addAdj(a, this.autoAdjCached(), b.smart / 100);
+    if (b.enhance) a = addAdj(a, BOOSTS.enhance, b.enhance / 100);
+    if (b.flash) a = addAdj(a, BOOSTS.flash, b.flash / 100);
+    return a;
+  }
+  /** Corrección automática (se calcula una vez por imagen) */
+  autoAdjCached() {
+    if (this._autoV !== this.srcVersion || !this._autoA) { this._autoA = this.autoFn ? this.autoFn(this.basePrev) : defaultAdj(); this._autoV = this.srcVersion; }
+    return this._autoA;
   }
   glParams(state = this.state) {
     const adj = this.effectiveAdj(state);
@@ -658,8 +715,9 @@ export class PhotoEditor {
         if (this.toolBase0 && this.cur !== this.toolBase0) { await this.toolBase0.canvas(); this.setCur(this.toolBase0); }
       }
       if (t.close) t.close(this);
-      const changed = !t.inline || this.cur !== this.toolBase0 || JSON.stringify({ ...this.state, overlays: this.state.overlays.length }) !== JSON.stringify({ ...this.toolSnap, overlays: this.toolSnap.overlays.length }) || this.state.overlays.length !== this.toolSnap.overlays.length;
+      const changed = !t.inline || this._forceCommit || this.cur !== this.toolBase0 || JSON.stringify({ ...this.state, overlays: this.state.overlays.length }) !== JSON.stringify({ ...this.toolSnap, overlays: this.toolSnap.overlays.length }) || this.state.overlays.length !== this.toolSnap.overlays.length;
       if (apply && t.history !== false && changed) this.commit(t.label);
+      this._forceCommit = false;
     } catch (e) { console.error(e); toast('Error: ' + e.message, 4000); }
     this._closing = false;
     this.tool = null; this.toolSrc = null; this.toolDims = null; this.disp = null; this.pointerTool = null; this.plainStage = false; this.hideOverlays = false;
@@ -723,12 +781,12 @@ export class PhotoEditor {
     this.updateHistBtns();
   }
   async undo() {
-    if (this.tool && this.tool.inline) { const id = this.tool.id; await this.closeTool(true); if (this.hIndex > 0) await this.restore(this.hIndex - 1); return this.openTool(id); }
+    if (this.tool && this.tool.inline) { const id = this.tool.id; await this.closeTool(true); if (this.hIndex > 0) await this.restore(this.hIndex - 1); this._reopening = true; try { await this.openTool(id); } finally { this._reopening = false; } return; }
     if (this.tool) { if (this.tool.undoLocal && this.tool.undoLocal(this)) return this.updateHistBtns(); return this._toolStep(this.toolUndo, this.toolRedo); }
     if (this.hIndex > 0) return this.restore(this.hIndex - 1);
   }
   async redo() {
-    if (this.tool && this.tool.inline) { const id = this.tool.id; await this.closeTool(true); if (this.hIndex < this.history.length - 1) await this.restore(this.hIndex + 1); return this.openTool(id); }
+    if (this.tool && this.tool.inline) { const id = this.tool.id; await this.closeTool(true); if (this.hIndex < this.history.length - 1) await this.restore(this.hIndex + 1); this._reopening = true; try { await this.openTool(id); } finally { this._reopening = false; } return; }
     if (this.tool) { if (this.tool.redoLocal && this.tool.redoLocal(this)) return this.updateHistBtns(); return this._toolStep(this.toolRedo, this.toolUndo); }
     if (this.hIndex < this.history.length - 1) return this.restore(this.hIndex + 1);
   }
@@ -747,6 +805,7 @@ export class PhotoEditor {
   }
   /** Dibuja el círculo de la brocha (radio en px de pantalla) */
   drawBrush(ctx, ui, rScreen) {
+    if (this.gesture || this.pointers.size >= 2) return;
     let cx, cy, strong = false;
     if (this._brushPrevUntil && performance.now() < this._brushPrevUntil) {
       // centro de la zona visible

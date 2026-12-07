@@ -164,12 +164,11 @@ function removeTool(id, label, magic) {
   return {
     id, label, icon: magic ? 'magic' : 'eraser',
     open(ed, panel) {
-      this.size = 36; this.strokes = []; this.masks = []; this.auto = !magic;
+      this.size = 36; this.strokes = []; this.masks = []; this.auto = true;
       this.prevMask = canvas(ed.basePrev.width, ed.basePrev.height);
       if (magic) {
         const row = ed.iconRow([{ id: 'tap', label: 'Tocar', icon: 'tap' }, { id: 'brush', label: 'Pincel', icon: 'brush' }, { id: 'erase', label: 'Quitar', icon: 'eraser' }], 'tap', (m) => { this.mode = m; });
-        row.append(h('button', { class: 'btn pri sm', style: { flex: 'none', alignSelf: 'center', marginLeft: 'auto' }, onclick: () => this.run(ed) }, '✨ Borrar'));
-        panel.append(row, h('div', { class: 'hint' }, 'Toca el objeto que quieras borrar (puedes tocar varios) y pulsa Borrar.'));
+        panel.append(row, h('div', { class: 'hint' }, 'Toca el objeto o persona y se borra solo. Con el pincel, pinta y suelta.'));
       } else panel.append(h('div', { class: 'hint' }, 'Pinta sobre lo que quieras borrar: se rellena al soltar el dedo.'));
       this.mode = magic ? 'tap' : 'brush';
       ed.setActionSlider({ label: 'Pincel', min: 6, max: 160, def: 36, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } });
@@ -189,8 +188,14 @@ function removeTool(id, label, magic) {
       try {
         const { magicSelect, maskToCanvas } = await import('../core/ai.js');
         const m = await magicSelect(ed.basePrev, clamp(p.nx, 0, 1), clamp(p.ny, 0, 1));
+        let on = 0; for (let i = 0; i < m.data.length; i++) if (m.data[i] > 0.5) on++;
+        const frac = on / m.data.length;
+        if (frac < 0.0005) { b.close(); return toast('No se encontró un objeto ahí. Prueba a tocar en el centro del objeto o usa el pincel.', 3000); }
+        if (frac > 0.6) { b.close(); return toast('La IA seleccionó casi toda la foto. Toca más cerca del objeto o usa el pincel.', 3500); }
         this.masks.push(maskToCanvas(m, m.w, m.h, { threshold: 0.5, soft: 0.1 }));
         this.redraw(ed);
+        b.close();
+        await this.run(ed); // borrar directamente
       } catch (e) { console.error(e); toast('No se pudo usar la IA: ' + e.message, 4000); } finally { b.close(); }
     },
     /** Máscara de una zona: canvas w×h del rectángulo (rx,ry) de una imagen W×H a escala k */

@@ -40,7 +40,8 @@ export async function serializeState(st) {
   const s = { ...st, overlays: [], canvas: { ...st.canvas } };
   if (st.canvas.image) { s.canvas.image = imgCache.get(st.canvas.image) || await toBlob(st.canvas.image); imgCache.set(st.canvas.image, s.canvas.image); }
   for (const o of st.overlays) {
-    const c = { ...o };
+    // las capas auxiliares (original, máscaras, caché) no se guardan; la imagen final sí
+    const { src, orig, erase, cut, _base, _dec, _decKey, _decImg, ...c } = o; void src; void orig; void erase; void cut; void _base; void _dec; void _decKey; void _decImg;
     if (o.img) { c.img = imgCache.get(o.img) || await toBlob(o.img); imgCache.set(o.img, c.img); }
     s.overlays.push(c);
   }
@@ -50,6 +51,6 @@ export async function deserializeState(s, defaults) {
   const st = { ...defaults, ...s, canvas: { ...defaults.canvas, ...s.canvas } };
   if (s.canvas?.image instanceof Blob) st.canvas.image = await fromBlob(s.canvas.image);
   st.overlays = [];
-  for (const o of s.overlays || []) st.overlays.push(o.img instanceof Blob ? { ...o, img: await fromBlob(o.img) } : o);
+  for (const o of s.overlays || []) { if (o.img instanceof Blob) { const img = await fromBlob(o.img); st.overlays.push({ ...o, img, src: img }); } else st.overlays.push(o); }
   return st;
 }

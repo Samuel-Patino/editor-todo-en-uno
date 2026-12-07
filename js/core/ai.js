@@ -16,25 +16,55 @@ async function vision() {
   if (!fileset) fileset = await v.FilesetResolver.forVisionTasks(WASM);
   return v;
 }
-async function create(Cls, opts) {
+async function create(Cls, opts, { preferCPU = false } = {}) {
+  if (preferCPU) return Cls.createFromOptions(fileset, { ...opts, baseOptions: { ...opts.baseOptions, delegate: 'CPU' } });
   try { return await Cls.createFromOptions(fileset, { ...opts, baseOptions: { ...opts.baseOptions, delegate: 'GPU' } }); }
   catch { return await Cls.createFromOptions(fileset, { ...opts, baseOptions: { ...opts.baseOptions, delegate: 'CPU' } }); }
 }
 const cache = {};
+const IS_IOS_AI = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent));
 
-/** Detecta caras → [{pts:[[x,y]...] en px de la imagen dada, box}] */
+/**
+ * Detecta caras → [{pts:[[x,y]...] en px de la imagen dada, box}].
+ * El detector de MediaPipe está pensado para selfies (caras grandes); para encontrar caras pequeñas o
+ * lejanas se analiza también la foto por zonas solapadas y se combinan los resultados.
+ */
 export async function detectFaces(img) {
   const v = await vision();
-  cache.face ||= await create(v.FaceLandmarker, { baseOptions: { modelAssetPath: MODELS.face }, runningMode: 'IMAGE', numFaces: 6, outputFaceBlendshapes: false });
+  cache.face ||= await create(v.FaceLandmarker, { baseOptions: { modelAssetPath: MODELS.face }, runningMode: 'IMAGE', numFaces: 8, minFaceDetectionConfidence: 0.3, minFacePresenceConfidence: 0.3, minTrackingConfidence: 0.3, outputFaceBlendshapes: false });
   const W = img.width, H = img.height;
-  const small = scaledCanvas(img, 1600);
-  const res = cache.face.detect(small);
-  return (res.faceLandmarks || []).map((lm) => {
-    const pts = lm.map((p) => [p.x * W, p.y * H]);
-    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
-    for (const [x, y] of pts) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
-    return { pts, box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } };
-  });
+  const found = [];
+  const run = (sx, sy, sw, sh) => {
+    const c = document.createElement('canvas');
+    const k = Math.min(1, 1024 / Math.max(sw, sh));
+    c.width = Math.max(1, Math.round(sw * k)); c.height = Math.max(1, Math.round(sh * k));
+    const x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
+    x.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);
+    const res = cache.face.detect(c);
+    c.width = c.height = 0;
+    for (const lm of res.faceLandmarks || []) {
+      const pts = lm.map((p) => [sx + p.x * sw, sy + p.y * sh]);
+      let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+      for (const [px, py] of pts) { x0 = Math.min(x0, px); y0 = Math.min(y0, py); x1 = Math.max(x1, px); y1 = Math.max(y1, py); }
+      const box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+      // descartar duplicados (misma cara vista desde dos zonas)
+      const dup = found.find((f) => Math.hypot(f.box.x + f.box.w / 2 - (box.x + box.w / 2), f.box.y + f.box.h / 2 - (box.y + box.h / 2)) < Math.max(f.box.w, box.w) * 0.5);
+      if (dup) { if (box.w > dup.box.w * 1.05 && box.w < dup.box.w * 1.6) Object.assign(dup, { pts, box }); continue; }
+      found.push({ pts, box });
+    }
+  };
+  run(0, 0, W, H);
+  // zonas: 2×2 y 3×3 con solape
+  for (const n of [2, 3]) {
+    if (found.length && n === 3) break;
+    const tw = (W / n) * 1.5, th = (H / n) * 1.5;
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const cx = (W * (i + 0.5)) / n, cy = (H * (j + 0.5)) / n;
+      const sx = Math.max(0, Math.min(W - tw, cx - tw / 2)), sy = Math.max(0, Math.min(H - th, cy - th / 2));
+      run(sx, sy, Math.min(tw, W), Math.min(th, H));
+    }
+  }
+  return found;
 }
 
 /**
@@ -79,7 +109,7 @@ export async function videoSegmenter() {
 /** Toque mágico: segmenta el objeto bajo el punto (x,y normalizados) */
 export async function magicSelect(img, x, y) {
   const v = await vision();
-  cache.magic ||= await create(v.InteractiveSegmenter, { baseOptions: { modelAssetPath: MODELS.magic }, outputConfidenceMasks: true, outputCategoryMask: false });
+  cache.magic ||= await create(v.InteractiveSegmenter, { baseOptions: { modelAssetPath: MODELS.magic }, outputConfidenceMasks: true, outputCategoryMask: false }, { preferCPU: IS_IOS_AI });
   const small = scaledCanvas(img, 1024);
   return new Promise((resolve) => {
     cache.magic.segment(small, { keypoint: { x, y } }, (r) => {

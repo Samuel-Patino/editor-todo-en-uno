@@ -59,14 +59,14 @@ function brushCursor(ed, ctx, ui, r) { ed.drawBrush(ctx, ui, r / ui); }
 const reshapeTool = {
   id: 'reshape', label: 'Reshape', icon: 'reshape',
   open(ed, panel) {
-    this.mode = 'push'; this.size = 60; this.str = 50;
+    this.mode = 'push'; this.size = 60; this.str = 40;
     ed.disp = new DispField(ed.base.width, ed.base.height, 640);
     this.hist = [];
     panel.append(
       ed.iconRow([{ id: 'push', label: 'Empujar', icon: 'hand' }, { id: 'bloat', label: 'Agrandar', icon: 'bloat' }, { id: 'pinch', label: 'Reducir', icon: 'pinch' }, { id: 'twirl', label: 'Girar', icon: 'rotate' }, { id: 'restore', label: 'Restaurar', icon: 'undo' }], 'push', (m) => { this.mode = m; }),
       ed.paramChips([
         { label: 'Tamaño', min: 10, max: 250, def: 60, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } },
-        { label: 'Fuerza', min: 5, max: 100, def: 50, get: () => this.str, set: (v) => { this.str = v; ed.previewBrush(); } },
+        { label: 'Fuerza', min: 5, max: 100, def: 40, get: () => this.str, set: (v) => { this.str = v; ed.previewBrush(); } },
       ]));
     this.redoH = [];
     const self = this;
@@ -74,8 +74,8 @@ const reshapeTool = {
     const rad = (p) => self.size * p.uiScale;
     const stamp = (p) => {
       const r = rad(p), k = self.str / 100;
-      if (self.mode === 'bloat' || self.mode === 'pinch') ed.disp.apply({ type: 'S', c: [p.ix, p.iy], r, s: (self.mode === 'bloat' ? 0.06 : -0.06) * k });
-      if (self.mode === 'twirl') ed.disp.apply({ type: 'R', c: [p.ix, p.iy], r, ang: 0.08 * k });
+      if (self.mode === 'bloat' || self.mode === 'pinch') ed.disp.apply({ type: 'S', c: [p.ix, p.iy], r, s: (self.mode === 'bloat' ? 0.035 : -0.035) * k });
+      if (self.mode === 'twirl') ed.disp.apply({ type: 'R', c: [p.ix, p.iy], r, ang: 0.045 * k });
       if (self.mode === 'restore') restoreField(ed.disp, p.ix, p.iy, r, 0.25 * k);
       ed.requestRender();
     };
@@ -83,11 +83,17 @@ const reshapeTool = {
       down(p) { self.hist.push(ed.disp.data.slice()); self.redoH = []; if (self.hist.length > 25) self.hist.shift(); ed.updateHistBtns(); last = p; stamp(p); clearInterval(timer); timer = setInterval(() => last && self.mode !== 'push' && stamp(last), 60); },
       move(p) {
         if (!last) return;
-        if (self.mode === 'push') { const v = [(p.ix - last.ix) * (0.4 + self.str / 100), (p.iy - last.iy) * (0.4 + self.str / 100)]; const r = rad(p); const m = Math.hypot(...v); if (m > r * 0.4) { v[0] *= (r * 0.4) / m; v[1] *= (r * 0.4) / m; } ed.disp.apply({ type: 'T', c: [last.ix, last.iy], r, v }); }
+        if (self.mode === 'push') {
+          // fuerza proporcionada: el contenido sigue al dedo como mucho a ~55% (con Fuerza al máximo)
+          const k = 0.08 + 0.47 * (self.str / 100);
+          const v = [(p.ix - last.ix) * k, (p.iy - last.iy) * k]; const r = rad(p); const m = Math.hypot(...v);
+          if (m > r * 0.15) { v[0] *= (r * 0.15) / m; v[1] *= (r * 0.15) / m; }
+          ed.disp.apply({ type: 'T', c: [last.ix, last.iy], r, v });
+        }
         last = p; if (self.mode !== 'push') stamp(p); ed.requestRender();
       },
       up() { last = null; clearInterval(timer); },
-      cancel() { last = null; clearInterval(timer); },
+      cancel() { if (last) { const prev = self.hist.pop(); if (prev) ed.disp.data.set(prev); ed.requestRender(); } last = null; clearInterval(timer); },
     };
   },
   drawUI(ed, ctx, ui) { brushCursor(ed, ctx, ui, this.size * ui); },
@@ -252,6 +258,7 @@ function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra, ai = f
         const m = new Float32Array(seg.faceSkin.length);
         for (let i = 0; i < m.length; i++) m[i] = Math.min(1, seg.faceSkin[i] + (this.fx === 'tone' ? seg.bodySkin[i] : 0));
         const L = this.L(this.fx);
+        this.hist.push({ type: 'auto', fx: this.fx, prev: L.autoMask, prevAmount: L.amount }); this.redoH = [];
         L.autoMask = maskToCanvas({ w: seg.w, h: seg.h, data: m }, seg.w * 2, seg.h * 2, { threshold: 0.45, soft: 0.2 });
         if (!autoSkin) L.amount = Math.min(L.amount, 0.5);
         L.dirty = true; this.setParams(ed); this.composite(ed);
@@ -306,6 +313,7 @@ function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra, ai = f
     undoLocal(ed) {
       const e = this.hist.pop(); if (!e) return false;
       if (e.type === 'patch') { this.redoH.push(e); ed._toolStep(ed.toolUndo, ed.toolRedo); return true; }
+      if (e.type === 'auto') { const L = this.L(e.fx); const cur = { type: 'auto', fx: e.fx, prev: L.autoMask, prevAmount: L.amount }; L.autoMask = e.prev; L.amount = e.prevAmount; L.dirty = true; this.redoH.push(cur); this.below = null; this.setParams(ed); this.composite(ed); return true; }
       const L = this.L(e.fx); e.s = L.strokes.pop(); L.dirty = true; this.redoH.push(e);
       if (e.fx !== this.fx) this.below = null;
       this.composite(ed); return true;
@@ -313,6 +321,7 @@ function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra, ai = f
     redoLocal(ed) {
       const e = this.redoH.pop(); if (!e) return false;
       if (e.type === 'patch') { this.hist.push(e); ed._toolStep(ed.toolRedo, ed.toolUndo); return true; }
+      if (e.type === 'auto') { const L = this.L(e.fx); const cur = { type: 'auto', fx: e.fx, prev: L.autoMask, prevAmount: L.amount }; L.autoMask = e.prev; L.amount = e.prevAmount; L.dirty = true; this.hist.push(cur); this.below = null; this.setParams(ed); this.composite(ed); return true; }
       const L = this.L(e.fx); L.strokes.push(e.s); L.dirty = true; this.hist.push(e);
       if (e.fx !== this.fx) this.below = null;
       this.composite(ed); return true;
