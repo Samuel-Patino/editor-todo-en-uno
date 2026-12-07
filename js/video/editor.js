@@ -175,7 +175,7 @@ export class VideoEditor {
     const [W, H] = outputSize(this.project, this.sources);
     const ww = this.prevWrap.clientWidth, wh = this.prevWrap.clientHeight;
     if (!ww || !wh) return;
-    const k = Math.min((ww - 16) / W, (wh - 16) / H);
+    const k = Math.min((ww - 8) / W, (wh - 8) / H);
     const cw = W * k, ch = H * k;
     Object.assign(this.stage.style, { width: cw + 'px', height: ch + 'px', left: (ww - cw) / 2 + 'px', top: (wh - ch) / 2 + 'px' });
     Object.assign(this.glC.style, { left: 0, top: 0, width: '100%', height: '100%' });
@@ -360,7 +360,9 @@ export class VideoEditor {
       laneY += lanes.length * LANE_H;
     }
     if (!this.project.overlays.length && !this.project.audio.length && !this.project.pips.length) inner.append(h('div', { class: 'tl-empty-label', style: { left: pad + 'px', top: ROW.lanes + 6 + 'px' } }, '♪ Toca Audio o Texto para añadir pistas'));
-    this.tl.style.height = Math.max(176, laneY + 30) + 'px';
+    // altura justa para el contenido (sin espacio vacío), con desplazamiento si hay muchas pistas
+    this.tl.style.height = Math.min(Math.max(ROW.lanes + 24, laneY + 8), Math.round(innerHeight * 0.34)) + 'px';
+    if (this._lastTlH !== this.tl.style.height) { this._lastTlH = this.tl.style.height; requestAnimationFrame(() => this.layoutPreview()); }
     this._autoScroll = true; this.tl.scrollLeft = this.t * pps;
   }
   paintClipThumbs(el, c, w) {

@@ -130,7 +130,7 @@ const drawTool = {
     this.d = d;
     panel.append(chips([{ id: 'pen', label: '✏️ Lápiz' }, { id: 'marker', label: '🖍 Marcador' }, { id: 'neon', label: '✨ Neón' }, { id: 'erase', label: '⌫ Borrador' }], 'pen', (m) => { this.mode = m; }),
       swatches(SWATCHES, this.color, (c) => { this.color = c || '#fff'; }),
-      slider({ label: 'Grosor', min: 1, max: 80, value: this.size, def: 8, onInput: (v) => { this.size = v; ed.requestRender(); } }),
+      slider({ label: 'Grosor', min: 1, max: 80, value: this.size, def: 8, onInput: (v) => { this.size = v; ed.previewBrush(); } }),
       slider({ label: 'Opacidad', min: 5, max: 100, value: 100, def: 100, onInput: (v) => { this.op = v / 100; } }),
       h('button', { class: 'btn sm', onclick: () => { d.paths.pop(); ed.requestRender(); } }, '↶ Deshacer trazo'));
     const self = this; let cur = null;
@@ -141,7 +141,7 @@ const drawTool = {
       cancel() { if (cur) { d.paths.pop(); cur = null; } },
     };
   },
-  drawUI(ed, ctx, ui) { const p = ed.hover; if (!p) return; ctx.save(); ctx.strokeStyle = '#fff'; ctx.lineWidth = ui; ctx.beginPath(); ctx.arc(p.sx, p.sy, (this.size * ui) / 2, 0, Math.PI * 2); ctx.stroke(); ctx.restore(); },
+  drawUI(ed, ctx, ui) { ed.drawBrush(ctx, ui, this.size / 2); },
   close(ed) { if (this.d && !this.d.paths.length) ed.state.overlays = ed.state.overlays.filter((o) => o !== this.d); },
 };
 
@@ -163,7 +163,7 @@ function removeTool(id, label, magic) {
       const go = h('button', { class: 'btn pri', onclick: () => this.run(ed) }, magic ? '✨ Borrar selección' : '✨ Borrar ahora');
       panel.append(
         magic ? h('div', { class: 'hint' }, 'Toca el objeto o persona que quieras borrar: la IA lo seleccionará. Puedes tocar varios y completar con el pincel.') : h('div', { class: 'hint' }, 'Pinta sobre lo que quieras borrar. Se rellena con el entorno al soltar el dedo.'),
-        slider({ label: 'Pincel', min: 6, max: 160, value: this.size, def: 36, onInput: (v) => { this.size = v; ed.requestRender(); } }),
+        slider({ label: 'Pincel', min: 6, max: 160, value: this.size, def: 36, onInput: (v) => { this.size = v; ed.previewBrush(); } }),
         magic ? chips([{ id: 'tap', label: '👆 Tocar objeto' }, { id: 'brush', label: '🖌 Pincel' }, { id: 'erase', label: '⌫ Quitar de selección' }], 'tap', (m) => { this.mode = m; }) : '',
         h('div', { class: 'row', style: { marginTop: '6px' } }, go, h('button', { class: 'btn sm', onclick: () => this.clear(ed) }, 'Limpiar')));
       this.mode = magic ? 'tap' : 'brush';
@@ -213,12 +213,13 @@ function removeTool(id, label, magic) {
       const b = busy('Borrando y rellenando…');
       try {
         const out = await inpaintCanvas(ed.base, mask, (p) => b.set(p));
-        if (out) ed.setBase(out, { noHistory: true });
+        if (out) ed.toolSetBase(out);
         this.done = true;
       } catch (e) { console.error(e); toast('Error: ' + e.message); } finally { b.close(); }
       this.clear(ed);
     },
-    drawUI(ed, ctx, ui) { if (this.mode === 'tap') return; const p = ed.hover; if (!p) return; ctx.save(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5 * ui; ctx.beginPath(); ctx.arc(p.sx, p.sy, (this.size * ui) / 2, 0, Math.PI * 2); ctx.stroke(); ctx.restore(); },
+    onBaseChange(ed) { this.clear(ed); },
+    drawUI(ed, ctx, ui) { if (this.mode === 'tap' && !(ed._brushPrevUntil > performance.now())) return; ed.drawBrush(ctx, ui, this.size / 2); },
   };
 }
 
@@ -239,7 +240,7 @@ const cutoutTool = {
       }),
       swatches(['#ffffff', '#000000', '#f2f2f2', '#ffd6e0', '#cfe8ff', '#fff4c2', '#d8f5d0', '#ff3d77', '#7a5cff'], this.color, (c) => { this.color = c || '#fff'; this.bg = 'color'; this.preview(ed); }),
       chips([{ id: 'erase', label: '⌫ Borrar más' }, { id: 'restore', label: '🖌 Restaurar' }], 'erase', (m) => { this.mode = m; }),
-      slider({ label: 'Pincel', min: 6, max: 160, value: 40, def: 40, onInput: (v) => { this.size = v; } }),
+      slider({ label: 'Pincel', min: 6, max: 160, value: 40, def: 40, onInput: (v) => { this.size = v; ed.previewBrush(); } }),
       h('div', { class: 'hint' }, 'Detecta personas automáticamente. Refina los bordes con los pinceles. Exporta en PNG para conservar la transparencia.'));
     this.mode = 'erase';
     const self = this; let cur = null;
@@ -250,6 +251,7 @@ const cutoutTool = {
     };
     this.preview(ed);
   },
+  drawUI(ed, ctx, ui) { ed.drawBrush(ctx, ui, this.size / 2); },
   build(src) {
     const W = src.width, H = src.height;
     const m = canvas(W, H), mx = m.getContext('2d');

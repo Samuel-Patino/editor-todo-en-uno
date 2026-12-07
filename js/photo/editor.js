@@ -109,8 +109,7 @@ export class PhotoEditor {
   groups() {
     return {
       beauty: [
-        { id: 'look', label: 'Look IA', icon: 'look', soon: true }, { id: 'face', label: 'Cara', icon: 'face' }, { id: 'eyes', label: 'Ojos', icon: 'eye' },
-        { id: 'nose', label: 'Nariz', icon: 'nose' }, { id: 'brows', label: 'Cejas', icon: 'brow' }, { id: 'mouth', label: 'Boca', icon: 'lips' },
+        { id: 'look', label: 'Look IA', icon: 'look', soon: true }, { id: 'face', label: 'Cara', icon: 'face' },
         { id: 'reshape', label: 'Reshape', icon: 'reshape' }, { id: 'makeup', label: 'Maquillaje', icon: 'makeup' }, { id: 'retouch', label: 'Retoque piel', icon: 'heal' },
         { id: 'wrinkles', label: 'Arrugas', icon: 'wrinkle' }, { id: 'facelift', label: 'Facelift', icon: 'lift' }, { id: 'hideface', label: 'Ocultar cara', icon: 'hide' },
         { id: 'skintone', label: 'Tono de piel', icon: 'skin' }, { id: 'expression', label: 'Expresión', icon: 'smile' }, { id: 'body', label: 'Cuerpo manual', icon: 'body' },
@@ -207,7 +206,7 @@ export class PhotoEditor {
     const dims = this.toolDims || [this.base.width, this.base.height];
     this.geo = this.computeGeo(dims[0], dims[1], !!this.plainStage);
     const g = this.geo;
-    const k = Math.min((ww - 24) / g.SW, (wh - 24) / g.SH);
+    const k = Math.min((ww - 16) / g.SW, (wh - 16) / g.SH);
     this.k = k;
     const cw = g.SW * k, chh = g.SH * k;
     this.stageCss = { w: cw, h: chh, x: (ww - cw) / 2, y: (wh - chh) / 2 };
@@ -390,6 +389,9 @@ export class PhotoEditor {
     this.ov.select(null);
     this.tool = t;
     this.toolSnap = cloneState(this.state);
+    this.toolBase0 = { base: this.base, basePrev: this.basePrev };
+    this.toolUndo = []; this.toolRedo = [];
+    this.updateHistBtns();
     this.panel.innerHTML = '';
     this.panelTitle.textContent = t.label;
     this.panelHead.classList.remove('hidden');
@@ -402,12 +404,19 @@ export class PhotoEditor {
     if (this._closing) return; this._closing = true;
     try {
       if (apply && t.apply) await t.apply(this);
-      if (!apply) { if (t.cancel) t.cancel(this); this.state = this.toolSnap; }
+      if (!apply) {
+        if (t.cancel) t.cancel(this);
+        this.state = this.toolSnap;
+        // deshacer también los cambios de píxeles hechos dentro de la herramienta (curar, remover…)
+        if (this.toolBase0 && this.base !== this.toolBase0.base) this.restoreBase(this.toolBase0);
+      }
       if (t.close) t.close(this);
       if (apply && t.history !== false) this.commit(t.label);
     } catch (e) { console.error(e); toast('Error: ' + e.message, 4000); }
     this._closing = false;
     this.tool = null; this.toolSrc = null; this.toolDims = null; this.disp = null; this.pointerTool = null; this.plainStage = false; this.hideOverlays = false;
+    this.toolUndo = []; this.toolRedo = []; this.toolBase0 = null;
+    this.updateHistBtns();
     this.panel.innerHTML = '';
     this.panelHead.classList.add('hidden');
     this.tabsBox.classList.remove('hidden');
@@ -430,14 +439,72 @@ export class PhotoEditor {
     this.hIndex = i;
     const baseChanged = e.base !== this.base;
     this.base = e.base; this.basePrev = e.basePrev; this.state = cloneState(e.state);
+    this.prevScale = this.basePrev.width / this.base.width;
     if (baseChanged) { this.srcVersion++; this.faces = null; this.segCache = null; }
     this.ov.select(null);
     this.updateHistBtns();
     this.layout();
   }
-  undo() { if (this.tool) return; if (this.hIndex > 0) this.restore(this.hIndex - 1); }
-  redo() { if (this.tool) return; if (this.hIndex < this.history.length - 1) this.restore(this.hIndex + 1); }
-  updateHistBtns() { this.btnUndo.disabled = this.hIndex <= 0; this.btnRedo.disabled = this.hIndex >= this.history.length - 1; }
+  /** Cambia los píxeles dentro de una herramienta guardando un paso para deshacer */
+  toolSetBase(c) {
+    this.toolUndo.push({ base: this.base, basePrev: this.basePrev });
+    if (this.toolUndo.length > 25) this.toolUndo.shift();
+    this.toolRedo = [];
+    this.setBase(c, { noHistory: true });
+    this.updateHistBtns();
+  }
+  restoreBase(b) {
+    this.base = b.base; this.basePrev = b.basePrev; this.prevScale = b.basePrev.width / b.base.width;
+    this.srcVersion++; this.faces = null; this.segCache = null;
+    this.layout();
+  }
+  undo() {
+    if (this.tool) {
+      const prev = this.toolUndo.pop(); if (!prev) return;
+      this.toolRedo.push({ base: this.base, basePrev: this.basePrev });
+      this.restoreBase(prev); this.tool.onBaseChange && this.tool.onBaseChange(this); this.updateHistBtns();
+      return;
+    }
+    if (this.hIndex > 0) this.restore(this.hIndex - 1);
+  }
+  redo() {
+    if (this.tool) {
+      const nx = this.toolRedo.pop(); if (!nx) return;
+      this.toolUndo.push({ base: this.base, basePrev: this.basePrev });
+      this.restoreBase(nx); this.tool.onBaseChange && this.tool.onBaseChange(this); this.updateHistBtns();
+      return;
+    }
+    if (this.hIndex < this.history.length - 1) this.restore(this.hIndex + 1);
+  }
+  updateHistBtns() {
+    if (this.tool) { this.btnUndo.disabled = !this.toolUndo?.length; this.btnRedo.disabled = !this.toolRedo?.length; return; }
+    this.btnUndo.disabled = this.hIndex <= 0; this.btnRedo.disabled = this.hIndex >= this.history.length - 1;
+  }
+
+  // ---------------- círculo de la brocha
+  /** Muestra el tamaño de la brocha en el centro durante un momento (al mover el slider) */
+  previewBrush() {
+    this._brushPrevUntil = performance.now() + 1300;
+    this.requestRender();
+    clearTimeout(this._bpT); this._bpT = setTimeout(() => this.requestRender(), 1350);
+  }
+  /** Dibuja el círculo de la brocha (radio en px de pantalla) */
+  drawBrush(ctx, ui, rScreen) {
+    let cx, cy, strong = false;
+    if (this._brushPrevUntil && performance.now() < this._brushPrevUntil) {
+      // centro de la zona visible
+      const wr = this.wrap.getBoundingClientRect(), r = this.ovC.getBoundingClientRect();
+      cx = ((wr.left + wr.width / 2 - r.left) / r.width) * this.geo.SW; cy = ((wr.top + wr.height / 2 - r.top) / r.height) * this.geo.SH;
+      strong = true;
+    } else if (this.hover) { cx = this.hover.sx; cy = this.hover.sy; }
+    else return;
+    const rad = rScreen * ui;
+    ctx.save();
+    if (strong) { ctx.fillStyle = 'rgba(255,61,119,.18)'; ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.fill(); }
+    ctx.strokeStyle = 'rgba(0,0,0,.6)'; ctx.lineWidth = 3 * ui; ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5 * ui; ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+  }
 
   // ---------------- caras / segmentación (con caché por versión)
   async getFaces() {

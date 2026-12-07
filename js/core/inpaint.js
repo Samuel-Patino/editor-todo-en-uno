@@ -1,5 +1,24 @@
 import { canvas } from './ui.js';
 
+// Un solo worker reutilizado (más rápido para toques repetidos como "Curar")
+let worker = null, queue = Promise.resolve();
+/** Rellena los píxeles con mask=1 en un bloque RGBA (w x h). Devuelve un Uint8ClampedArray nuevo. */
+export function inpaintData(w, h, rgba, mask, onProgress) {
+  const job = () => new Promise((res, rej) => {
+    worker ||= new Worker(new URL('./inpaint-worker.js', import.meta.url));
+    worker.onmessage = (e) => {
+      if (e.data.progress != null) onProgress && onProgress(e.data.progress);
+      if (e.data.done) res(e.data.rgba);
+      if (e.data.error) rej(new Error(e.data.error));
+    };
+    worker.onerror = (e) => { worker.terminate(); worker = null; rej(e); };
+    worker.postMessage({ w, h, rgba, mask });
+  });
+  const p = queue.then(job, job);
+  queue = p.catch(() => {});
+  return p;
+}
+
 /**
  * Rellena la zona marcada en maskCanvas (alfa>0) usando la propia imagen.
  * Sólo se modifican los píxeles marcados; el resto queda intacto (sin pérdida).
@@ -22,17 +41,7 @@ export async function inpaintCanvas(base, maskCanvas, onProgress) {
   const m = new Uint8Array(rw * rh);
   const alpha = new Float32Array(rw * rh);
   for (let i = 0; i < rw * rh; i++) { const a = maskReg[i * 4 + 3]; alpha[i] = a / 255; m[i] = a > 20 ? 1 : 0; }
-  const worker = new Worker(new URL('./inpaint-worker.js', import.meta.url));
-  const result = await new Promise((res, rej) => {
-    worker.onmessage = (e) => {
-      if (e.data.progress != null) onProgress && onProgress(e.data.progress);
-      if (e.data.done) res(e.data.rgba);
-      if (e.data.error) rej(new Error(e.data.error));
-    };
-    worker.onerror = (e) => rej(e);
-    worker.postMessage({ w: rw, h: rh, rgba: region.data, mask: m });
-  });
-  worker.terminate();
+  const result = await inpaintData(rw, rh, region.data, m, onProgress);
   // mezclar sólo en la zona (bordes suaves según alfa de la máscara)
   const src = region.data;
   for (let i = 0; i < rw * rh; i++) {
