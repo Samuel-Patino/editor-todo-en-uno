@@ -13,8 +13,10 @@ const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouc
 
 // iOS (app instalada): a veces la ventana es más corta que la pantalla y queda una franja vacía abajo.
 // Forzamos que la app ocupe toda la pantalla.
+function safeTop() { const p = document.createElement('div'); p.style.cssText = 'position:fixed;top:0;padding-top:env(safe-area-inset-top);visibility:hidden'; document.body.append(p); const v = parseFloat(getComputedStyle(p).paddingTop) || 0; p.remove(); return v; }
 function fitScreen() {
-  if (!isIOS || !isStandalone()) return;
+  // sólo hace falta con la barra de estado translúcida (instalaciones antiguas); con la opaca la ventana ya es exacta
+  if (!isIOS || !isStandalone() || safeTop() < 1) { app.style.bottom = ''; app.style.height = ''; return; }
   const portrait = innerHeight >= innerWidth;
   const full = portrait ? Math.max(screen.height, screen.width) : Math.min(screen.height, screen.width);
   if (full > innerHeight + 2) { app.style.bottom = 'auto'; app.style.height = full + 'px'; }

@@ -6,6 +6,7 @@ import { sharedRenderer, renderFull, defaultAdj, addAdj, TILE_MAX, releaseCanvas
 import { DispField, faceOps, FACE_SLIDERS, faceFrame } from '../core/warp.js';
 import { FACE } from '../core/ai.js';
 import { newSticker } from '../core/overlay.js';
+import { icon } from '../core/icons.js';
 
 const raf = (fn) => { let p = 0; return () => { if (p) return; p = requestAnimationFrame(() => { p = 0; fn(); }); }; };
 const avg = (pts, idx) => { let x = 0, y = 0; for (const i of idx) { x += pts[i][0]; y += pts[i][1]; } return [x / idx.length, y / idx.length]; };
@@ -36,7 +37,7 @@ function faceWarpTool(id, label, ic, groups, note) {
       const sliders = h('div');
       const renderG = (g) => {
         sliders.innerHTML = '';
-        sliders.append(ed.paramChips(FACE_SLIDERS[g].map(([k, name]) => ({ label: name, min: -100, max: 100, def: 0, get: () => Math.round((this.vals[k] || 0) * 100), set: (v) => { this.vals[k] = v / 100; rebuild(); } }))));
+        sliders.append(ed.paramChips(FACE_SLIDERS[g].map(([k, name]) => ({ label: name, min: -100, max: 100, def: 0, get: () => Math.round((this.vals[k] || 0) * 100), set: (v) => { this.vals[k] = v / 100; rebuild(); } })), 0, { chips: true }));
       };
       if (groups.length > 1) panel.append(chips(groups.map((g) => ({ id: g, label: { cara: 'Cara', ojos: 'Ojos', nariz: 'Nariz', cejas: 'Cejas', boca: 'Boca', expresion: 'Expresión', lift: 'Lifting' }[g] })), groups[0], renderG));
       panel.append(sliders);
@@ -62,13 +63,11 @@ const reshapeTool = {
     ed.disp = new DispField(ed.base.width, ed.base.height, 640);
     this.hist = [];
     panel.append(
-      chips([{ id: 'push', label: 'Empujar' }, { id: 'bloat', label: 'Agrandar' }, { id: 'pinch', label: 'Reducir' }, { id: 'twirl', label: 'Girar' }, { id: 'restore', label: 'Restaurar' }], 'push', (m) => { this.mode = m; }),
+      ed.iconRow([{ id: 'push', label: 'Empujar', icon: 'hand' }, { id: 'bloat', label: 'Agrandar', icon: 'bloat' }, { id: 'pinch', label: 'Reducir', icon: 'pinch' }, { id: 'twirl', label: 'Girar', icon: 'rotate' }, { id: 'restore', label: 'Restaurar', icon: 'undo' }], 'push', (m) => { this.mode = m; }),
       ed.paramChips([
         { label: 'Tamaño', min: 10, max: 250, def: 60, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } },
         { label: 'Fuerza', min: 5, max: 100, def: 50, get: () => this.str, set: (v) => { this.str = v; ed.previewBrush(); } },
-      ]),
-      h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: () => { this.hist.push(ed.disp.data.slice()); ed.disp.clear(); ed.requestRender(); ed.updateHistBtns(); } }, 'Reiniciar'),
-        h('span', { class: 'hint', style: { margin: 0 } }, 'Arrastra sobre la foto · dos dedos = zoom')));
+      ]));
     this.redoH = [];
     const self = this;
     let last = null, timer = null;
@@ -147,40 +146,41 @@ export const BRUSH_FX = {
   tone: { label: 'Tono', make: (s, o, c) => tintCanvas(s, o.color || '#e8b796', o.bright || 0, c), skin: true },
 };
 
-// ======================= Herramienta genérica de pincel
+// ======================= Herramienta genérica de pincel (por capas: cada función guarda sus trazos)
 const HINTS_SHOWN = new Set();
-function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra } = {}) {
+const FX_ICON = { smooth: 'drop', conceal: 'opacity', heal: 'heal', glow: 'sparkle', matte: 'skin', fade: 'haze', wrinkles: 'wrinkle', circles: 'eye', detail: 'sharp', texture: 'grain', structure: 'contrast', teeth: 'teeth', lighten: 'sun', darken: 'moon', saturate: 'drop', desat: 'contrast', blur: 'haze', sharpen: 'sharp', mosaic: 'mosaic', tone: 'skin' };
+const FX_SHORT = { matte: 'Mate', teeth: 'Dientes' };
+
+function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra, ai = false } = {}) {
   return {
     id, label, icon: ic,
     async open(ed, panel) {
-      this.fx = fxIds[0]; this.size = 40; this.hard = 0.4; this.amount = 0.85; this.erase = false; this.opts = { color: '#e8b796', bright: 0 };
-      this.strokes = []; this.autoMask = null; this.effCache = {}; this.healing = []; this.healCur = null; this.strokeFx = null;
-      this.maskPrev = canvas(ed.basePrev.width, ed.basePrev.height);
+      this.fx = fxIds[0]; this.size = 40; this.erase = false; this.opts = { color: '#e8b796', bright: 0 };
+      this.layers = {}; this.effCache = {}; this.healing = []; this.healCur = null; this.hist = []; this.redoH = [];
+      this.below = null;
       ed.toolSrc = ed.basePrev;
-      if (fxIds.length > 1) panel.append(chips(fxIds.map((k) => ({ id: k, label: BRUSH_FX[k].label })), this.fx, (k) => { this.fx = k; this.refresh(ed); }));
-      const modeChips = chips([{ id: 'brush', label: '🖌 Pincel' }, { id: 'erase', label: '⌫ Borrar' }], 'brush', (m) => { this.erase = m === 'erase'; });
-      this.params = [
-        { label: 'Tamaño', min: 4, max: 200, def: 40, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } },
-        { label: 'Intensidad', min: 0, max: 100, def: 85, get: () => Math.round(this.amount * 100), set: (v) => { this.amount = v / 100; this.composite(ed); } },
-        { label: 'Dureza', min: 0, max: 100, def: 40, get: () => Math.round(this.hard * 100), set: (v) => { this.hard = v / 100; ed.previewBrush(); } },
-      ];
-      if (extra) extra(this, ed, panel);
-      const pc = ed.paramChips(this.params);
-      modeChips.style.flex = 'none'; Object.assign(pc.style, { flex: '1', minWidth: '0' });
-      panel.append(h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center' } }, modeChips, pc));
-      this.redoS = [];
-      const row = h('div', { class: 'row' });
-      if (autoSkin || BRUSH_FX[this.fx]?.skin) row.append(h('button', { class: 'btn sm pri', onclick: () => this.auto(ed) }, '✨ Auto (detectar piel)'));
-      row.append(h('button', { class: 'btn sm', onclick: () => { this.strokes = []; this.autoMask = null; this.repaint(ed); ed.updateHistBtns(); } }, 'Limpiar'));
-      if (hint && !HINTS_SHOWN.has(id)) { HINTS_SHOWN.add(id); toast(hint, 2600); }
+      const showAI = ai || autoSkin;
+      const items = fxIds.map((k) => ({ id: k, label: FX_SHORT[k] || BRUSH_FX[k].label, icon: FX_ICON[k] || 'brush' }));
+      const eraserBtn = () => {
+        const b = h('button', { class: 'tab eraser' + (this.erase ? ' on' : ''), title: 'Borrar sólo lo hecho con esta función', onclick: () => { this.erase = !this.erase; b.classList.toggle('on', this.erase); toast(this.erase ? 'Borrador: sólo borra lo de ' + (FX_SHORT[this.fx] || BRUSH_FX[this.fx].label) : 'Pincel', 1200); } }, icon('eraser'));
+        return b;
+      };
+      const row = ed.iconRow(items, this.fx, (k) => { this.fx = k; this.erase = false; this.below = null; this.setParams(ed); this.refresh(ed); }, eraserBtn);
+      if (showAI) row.prepend(h('button', { class: 'tab', title: 'Detectar piel con IA', onclick: () => this.auto(ed) }, icon('sparkle'), h('span', {}, 'IA')));
       panel.append(row);
+      this.extraParams = [];
+      if (extra) extra(this, ed, panel);
+      this.setParams(ed);
+      if (hint && !HINTS_SHOWN.has(id)) { HINTS_SHOWN.add(id); toast(hint, 2600); }
       const self = this;
       let cur = null;
       ed.pointerTool = {
         down(p) {
-          cur = { erase: self.erase, size: (self.size * p.uiScale) / ed.base.width, hard: self.hard, pts: [[p.nx, p.ny]] };
+          const L = self.L(self.fx);
+          cur = { erase: self.erase, size: (self.size * p.uiScale) / ed.base.width, hard: L.hard, pts: [[p.nx, p.ny]] };
           if (BRUSH_FX[self.fx].heal) { self.healCur = cur; return; }
-          self.strokeFx = self.fx; self.strokes.push(cur); self.redoS = []; self.paintDab(ed, cur, 0); self.composite(ed); ed.updateHistBtns();
+          L.strokes.push(cur); self.hist.push({ type: 'stroke', fx: self.fx }); self.redoH = [];
+          self.paintDab(ed, cur, 0); self.composite(ed); ed.updateHistBtns();
         },
         move(p) {
           if (!cur) return; cur.pts.push([p.nx, p.ny]);
@@ -189,96 +189,164 @@ function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra } = {})
         },
         up() {
           if (!cur) return; const s = cur; cur = null;
-          if (s === self.healCur) { self.healCur = null; if (!s.erase) self.queueHeal(ed, s); }
+          if (s === self.healCur) { self.healCur = null; if (s.erase) self.queueHealErase(ed, s); else self.queueHeal(ed, s); }
         },
-        cancel() { if (cur && cur !== self.healCur) self.strokes.pop(); self.healCur = null; cur = null; self.repaint(ed); },
+        cancel() {
+          if (cur && cur !== self.healCur) { self.L(self.fx).strokes.pop(); self.hist.pop(); self.L(self.fx).dirty = true; }
+          self.healCur = null; cur = null; self.composite(ed);
+        },
       };
       if (autoSkin && this.autoOnOpen !== false) await this.auto(ed);
       this.refresh(ed);
     },
-    effect(ed, src, full) {
-      const fx = BRUSH_FX[this.fx].heal ? (this.strokeFx || 'smooth') : this.fx;
+    L(fx) { return (this.layers[fx] ||= { strokes: [], amount: BRUSH_FX[fx].heal ? 1 : 0.85, hard: 0.4, autoMask: null, mask: null, dirty: true }); },
+    setParams(ed) {
+      const fx = this.fx;
+      ed.paramChips([
+        { label: 'Tamaño', min: 4, max: 200, def: 40, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } },
+        ...this.extraParams,
+        { label: 'Intensidad', min: 0, max: 100, def: BRUSH_FX[fx].heal ? 100 : 85, get: () => Math.round(this.L(fx).amount * 100), set: (v) => { this.L(fx).amount = v / 100; this.composite(ed); } },
+        { label: 'Dureza', min: 0, max: 100, def: 40, get: () => Math.round(this.L(fx).hard * 100), set: (v) => { this.L(fx).hard = v / 100; ed.previewBrush(); } },
+      ]);
+    },
+    effect(ed, fx, src, full) {
       const k = fx + (full ? 'F' : 'P') + ed.srcVersion + JSON.stringify(this.opts);
       if (!full && this.effCache[k]) return this.effCache[k];
       const e = BRUSH_FX[fx].make(src, this.opts);
-      if (!full) this.effCache = { [k]: e };
+      if (!full) { for (const key of Object.keys(this.effCache)) if (key.startsWith(fx + 'P')) { releaseCanvas(this.effCache[key]); delete this.effCache[key]; } this.effCache[k] = e; }
       return e;
     },
-    refresh(ed) { if (BRUSH_FX[this.fx].heal) { ed.toolSrc = ed.basePrev; ed.toolSrcDirty = true; ed.requestRender(); return; } this.effPrev = this.effect(ed, ed.basePrev, false); this.composite(ed); },
-    paintDab(ed, s, i) {
-      const c = this.maskPrev, x = c.getContext('2d');
-      drawStrokeSeg(x, s, i, c.width, c.height);
+    active() { return fxIds.filter((fx) => !BRUSH_FX[fx].heal && this.layers[fx] && (this.layers[fx].strokes.length || this.layers[fx].autoMask)); },
+    maskOf(ed, fx) {
+      const L = this.L(fx), W = ed.basePrev.width, H = ed.basePrev.height;
+      if (!L.mask || L.mask.width !== W || L.mask.height !== H) { if (L.mask) releaseCanvas(L.mask); L.mask = canvas(W, H); L.dirty = true; }
+      if (L.dirty) {
+        const x = L.mask.getContext('2d');
+        x.globalCompositeOperation = 'source-over'; x.clearRect(0, 0, W, H);
+        if (L.autoMask) x.drawImage(L.autoMask, 0, 0, W, H);
+        for (const s of L.strokes) for (let i = 0; i < s.pts.length; i++) drawStrokeSeg(x, s, i, W, H);
+        L.dirty = false;
+      }
+      return L.mask;
     },
-    repaint(ed) {
-      const c = this.maskPrev, x = c.getContext('2d');
-      x.globalCompositeOperation = 'source-over'; x.clearRect(0, 0, c.width, c.height);
-      if (this.autoMask) x.drawImage(this.autoMask, 0, 0, c.width, c.height);
-      for (const s of this.strokes) for (let i = 0; i < s.pts.length; i++) drawStrokeSeg(x, s, i, c.width, c.height);
-      this.composite(ed);
-    },
+    paintDab(ed, s, i) { const m = this.maskOf(ed, this.fx); drawStrokeSeg(m.getContext('2d'), s, i, m.width, m.height); },
+    refresh(ed) { this.below = null; this.composite(ed); },
+    /** Vista previa: capas de las demás funciones (en caché) + la función actual */
     composite(ed) {
-      if (BRUSH_FX[this.fx].heal) return;
-      ed.toolSrc = compositeMasked(ed.basePrev, this.effPrev || ed.basePrev, this.maskPrev, this.amount);
-      ed.toolSrcDirty = true; ed.requestRender();
+      const act = this.active();
+      if (!this.below) {
+        let out = ed.basePrev;
+        for (const fx of act) if (fx !== this.fx) { const n = compositeMasked(out, this.effect(ed, fx, ed.basePrev, false), this.maskOf(ed, fx), this.L(fx).amount); if (out !== ed.basePrev) releaseCanvas(out); out = n; }
+        this.below = out;
+      }
+      let out = this.below;
+      if (act.includes(this.fx)) out = compositeMasked(this.below, this.effect(ed, this.fx, ed.basePrev, false), this.maskOf(ed, this.fx), this.L(this.fx).amount);
+      if (ed.toolSrc && ed.toolSrc !== ed.basePrev && ed.toolSrc !== this.below && ed.toolSrc !== out) releaseCanvas(ed.toolSrc);
+      ed.toolSrc = out; ed.toolSrcDirty = true; ed.requestRender();
     },
     async auto(ed) {
+      if (BRUSH_FX[this.fx].heal) return toast('Elige otra función (p. ej. Suavizar) para usar la IA');
       try {
         const seg = await ed.getSegmentation();
         const { maskToCanvas } = await import('../core/ai.js');
         const m = new Float32Array(seg.faceSkin.length);
         for (let i = 0; i < m.length; i++) m[i] = Math.min(1, seg.faceSkin[i] + (this.fx === 'tone' ? seg.bodySkin[i] : 0));
-        this.autoMask = maskToCanvas({ w: seg.w, h: seg.h, data: m }, seg.w * 2, seg.h * 2, { threshold: 0.45, soft: 0.2 });
-        this.repaint(ed);
-        toast('Piel detectada. Puedes retocar con el pincel o el borrador.');
+        const L = this.L(this.fx);
+        L.autoMask = maskToCanvas({ w: seg.w, h: seg.h, data: m }, seg.w * 2, seg.h * 2, { threshold: 0.45, soft: 0.2 });
+        if (!autoSkin) L.amount = Math.min(L.amount, 0.5);
+        L.dirty = true; this.setParams(ed); this.composite(ed);
+        toast('Piel detectada. Ajusta la intensidad o borra zonas con el borrador.', 2200);
       } catch (e) { console.error(e); toast('No se pudo usar la IA: ' + e.message, 4000); }
     },
-    queueHeal(ed, s) {
-      const W = ed.base.width, H = ed.base.height, g = ed.geo;
-      const c = s.pts[s.pts.length >> 1];
-      const mark = { x: g.img.x + c[0] * W, y: g.img.y + c[1] * H, r: (s.size * W) / 2, pts: s.pts };
+    _queue(ed, s, job) {
+      const W = ed.base.width, H = ed.base.height, g = ed.geo, c = s.pts[s.pts.length >> 1];
+      const mark = { x: g.img.x + c[0] * W, y: g.img.y + c[1] * H, r: (s.size * W) / 2, pts: s.pts, erase: s.erase };
       this.healing.push(mark);
       const tick = setInterval(() => ed.requestRender(), 60);
       this._healQ = (this._healQ || Promise.resolve()).then(async () => {
-        try {
-          const { healBlemish } = await import('../core/heal.js');
-          const res = await healBlemish(ed.base, s, this.amount);
-          if (ed.tool !== this) return;
-          if (res) ed.toolPatch(res.rect, (ctx) => ctx.putImageData(res.data, res.rect.x, res.rect.y));
-          else toast('No se detectó ninguna imperfección en esa zona', 1600);
-        } catch (e) { console.error(e); toast('Error al curar: ' + e.message); }
+        try { if (ed.tool === this) await job(); }
+        catch (e) { console.error(e); toast('Error: ' + e.message); }
         finally { clearInterval(tick); this.healing = this.healing.filter((m) => m !== mark); ed.requestRender(); }
       });
     },
-    canUndoLocal() { return this.strokes?.length > 0; },
-    canRedoLocal() { return this.redoS?.length > 0; },
-    undoLocal(ed) { if (!this.strokes.length) return false; this.redoS.push(this.strokes.pop()); this.repaint(ed); return true; },
-    redoLocal(ed) { if (!this.redoS?.length) return false; this.strokes.push(this.redoS.pop()); this.repaint(ed); return true; },
-    onBaseChange(ed) { this.effCache = {}; this.maskPrev = (() => { const c = canvas(ed.basePrev.width, ed.basePrev.height); c.getContext('2d').drawImage(this.maskPrev, 0, 0, c.width, c.height); return c; })(); this.refresh(ed); },
+    queueHeal(ed, s) {
+      this._queue(ed, s, async () => {
+        const { healBlemish } = await import('../core/heal.js');
+        const res = await healBlemish(ed.base, s, this.L('heal').amount);
+        if (ed.tool !== this) return;
+        if (!res) return toast('No se detectó ninguna imperfección en esa zona', 1600);
+        ed.toolPatch(res.rect, (ctx) => ctx.putImageData(res.data, res.rect.x, res.rect.y), 'heal');
+        this.hist.push({ type: 'patch' }); this.redoH = []; ed.updateHistBtns();
+      });
+    },
+    /** Borrador de "Curar": devuelve los píxeles originales sólo donde se curó */
+    queueHealErase(ed, s) {
+      this._queue(ed, s, async () => {
+        const W = ed.base.width, H = ed.base.height, r = (s.size * W) / 2 + 2;
+        let x0 = W, y0 = H, x1 = 0, y1 = 0;
+        for (const [x, y] of s.pts) { x0 = Math.min(x0, x * W - r); y0 = Math.min(y0, y * H - r); x1 = Math.max(x1, x * W + r); y1 = Math.max(y1, y * H + r); }
+        const R = { x: Math.max(0, Math.floor(x0)), y: Math.max(0, Math.floor(y0)) }; R.w = Math.min(W, Math.ceil(x1)) - R.x; R.h = Math.min(H, Math.ceil(y1)) - R.y;
+        const hit = (p) => p.r.x < R.x + R.w && p.r.x + p.r.w > R.x && p.r.y < R.y + R.h && p.r.y + p.r.h > R.y;
+        const patches = ed.toolUndo.filter((e) => e.patch && e.patch.tag === 'heal' && hit(e.patch)).map((e) => e.patch);
+        if (!patches.length) return toast('Aquí no hay nada curado', 1400);
+        const tmp = canvas(R.w, R.h), t = tmp.getContext('2d');
+        t.drawImage(ed.base, R.x, R.y, R.w, R.h, 0, 0, R.w, R.h);
+        for (const p of patches.reverse()) t.putImageData(p.before, p.r.x - R.x, p.r.y - R.y);
+        const m = canvas(R.w, R.h), mx = m.getContext('2d');
+        mx.translate(-R.x, -R.y);
+        for (let i = 0; i < s.pts.length; i++) drawStrokeSeg(mx, { ...s, erase: false, hard: 0.8 }, i, W, H);
+        t.globalCompositeOperation = 'destination-in'; t.drawImage(m, 0, 0);
+        ed.toolPatch(R, (ctx) => ctx.drawImage(tmp, R.x, R.y), 'healerase');
+        releaseCanvas(m); releaseCanvas(tmp);
+        this.hist.push({ type: 'patch' }); this.redoH = []; ed.updateHistBtns();
+      });
+    },
+    canUndoLocal() { return this.hist?.length > 0; },
+    canRedoLocal() { return this.redoH?.length > 0; },
+    undoLocal(ed) {
+      const e = this.hist.pop(); if (!e) return false;
+      if (e.type === 'patch') { this.redoH.push(e); ed._toolStep(ed.toolUndo, ed.toolRedo); return true; }
+      const L = this.L(e.fx); e.s = L.strokes.pop(); L.dirty = true; this.redoH.push(e);
+      if (e.fx !== this.fx) this.below = null;
+      this.composite(ed); return true;
+    },
+    redoLocal(ed) {
+      const e = this.redoH.pop(); if (!e) return false;
+      if (e.type === 'patch') { this.hist.push(e); ed._toolStep(ed.toolRedo, ed.toolUndo); return true; }
+      const L = this.L(e.fx); L.strokes.push(e.s); L.dirty = true; this.hist.push(e);
+      if (e.fx !== this.fx) this.below = null;
+      this.composite(ed); return true;
+    },
+    onBaseChange(ed) { for (const k of Object.keys(this.effCache)) releaseCanvas(this.effCache[k]); this.effCache = {}; for (const L of Object.values(this.layers)) L.dirty = true; this.refresh(ed); },
     drawUI(ed, ctx, ui) {
       const g = ed.geo, W = g.img.w, H = g.img.h;
-      // trazo de curar en curso y zonas procesándose
-      const paint = (pts, r, alpha) => { ctx.save(); ctx.strokeStyle = `rgba(255,61,119,${alpha})`; ctx.fillStyle = ctx.strokeStyle; ctx.lineCap = ctx.lineJoin = 'round'; ctx.lineWidth = r * 2; ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(g.img.x + x * W, g.img.y + y * H) : ctx.moveTo(g.img.x + x * W, g.img.y + y * H))); if (pts.length === 1) { ctx.arc(g.img.x + pts[0][0] * W, g.img.y + pts[0][1] * H, r, 0, Math.PI * 2); ctx.fill(); } else ctx.stroke(); ctx.restore(); };
-      if (this.healCur) paint(this.healCur.pts, (this.healCur.size * ed.base.width) / 2, 0.3);
+      const paint = (pts, r, col) => { ctx.save(); ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineCap = ctx.lineJoin = 'round'; ctx.lineWidth = r * 2; ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(g.img.x + x * W, g.img.y + y * H) : ctx.moveTo(g.img.x + x * W, g.img.y + y * H))); if (pts.length === 1) { ctx.arc(g.img.x + pts[0][0] * W, g.img.y + pts[0][1] * H, r, 0, Math.PI * 2); ctx.fill(); } else ctx.stroke(); ctx.restore(); };
+      if (this.healCur) paint(this.healCur.pts, (this.healCur.size * ed.base.width) / 2, this.healCur.erase ? 'rgba(255,255,255,.3)' : 'rgba(255,61,119,.3)');
       const t = performance.now() / 1000;
-      for (const m of this.healing) { paint(m.pts, m.r, 0.12 + 0.1 * Math.sin(t * 8)); }
+      for (const m of this.healing) paint(m.pts, m.r, `rgba(${m.erase ? '255,255,255' : '255,61,119'},${0.12 + 0.1 * Math.sin(t * 8)})`);
       brushCursor(ed, ctx, ui, (this.size * ui) / 2);
     },
     async apply(ed) {
       if (this._healQ) await this._healQ;
-      if (!this.strokes.length && !this.autoMask) return;
-      if (BRUSH_FX[this.fx].heal && this.strokeFx) this.fx = this.strokeFx;
-      if (BRUSH_FX[this.fx].heal) return;
+      const act = this.active();
+      if (!act.length) return;
       const b = busy('Aplicando a resolución completa…');
       try {
         await new Promise((r) => setTimeout(r, 20));
-        const fxDef = BRUSH_FX[this.fx], opts = this.opts;
-        const out = tiledBrush(ed.base, (tile, cc) => fxDef.make(tile, opts, cc), (mx, W, H) => {
-          if (this.autoMask) mx.drawImage(this.autoMask, 0, 0, W, H);
-          for (const s of this.strokes) for (let i = 0; i < s.pts.length; i++) drawStrokeSeg(mx, s, i, W, H);
-        }, this.amount, this.strokes, !!this.autoMask);
+        let out = ed.base;
+        for (const fx of act) {
+          const L = this.L(fx), fxDef = BRUSH_FX[fx], opts = this.opts;
+          const n = tiledBrush(out, (tile, cc) => fxDef.make(tile, opts, cc), (mx, W, H) => {
+            if (L.autoMask) mx.drawImage(L.autoMask, 0, 0, W, H);
+            for (const s of L.strokes) for (let i = 0; i < s.pts.length; i++) drawStrokeSeg(mx, s, i, W, H);
+          }, L.amount, L.strokes, !!L.autoMask);
+          if (out !== ed.base) releaseCanvas(out);
+          out = n;
+        }
         ed.setBase(out, { noHistory: true });
       } finally { b.close(); }
     },
+    close() { for (const k of Object.keys(this.effCache || {})) releaseCanvas(this.effCache[k]); this.effCache = {}; for (const L of Object.values(this.layers || {})) if (L.mask) releaseCanvas(L.mask); },
   };
 }
 function drawStrokeSeg(x, s, i, W, H) {
@@ -535,7 +603,7 @@ const bodyTool = {
         { label: 'Tamaño zona', min: 5, max: 50, def: 18, get: () => Math.round(this.slimR * 100), set: (v) => { this.slimR = v / 100; this.preview(ed); } },
       ]), h('div', { class: 'hint' }, 'Toca el centro de la zona (cintura, brazo, pierna).'));
     };
-    panel.append(chips([{ id: 'legs', label: 'Alargar' }, { id: 'slim', label: 'Adelgazar zona' }], 'legs', (m) => { this.mode = m; render(); this.preview(ed); }), box);
+    panel.append(ed.iconRow([{ id: 'legs', label: 'Alargar', icon: 'lift' }, { id: 'slim', label: 'Adelgazar', icon: 'pinch' }], 'legs', (m) => { this.mode = m; render(); this.preview(ed); }), box);
     render();
     const self = this; let drag = null;
     ed.pointerTool = {
@@ -605,14 +673,13 @@ export const beautyTools = [
   faceWarpTool('facelift', 'Facelift', 'lift', ['lift']),
   reshapeTool,
   makeupTool,
-  brushTool('retouch', 'Retoque piel', 'heal', ['smooth', 'conceal', 'heal', 'glow', 'matte', 'fade', 'wrinkles', 'circles', 'detail', 'texture', 'structure', 'teeth'],
-    { hint: 'Elige la función y toca o pinta con el dedo. "Curar" borra granitos y manchas al soltar el dedo.' }),
+  brushTool('retouch', 'Retoque piel', 'heal', ['smooth', 'conceal', 'heal', 'glow', 'matte', 'fade', 'wrinkles', 'circles', 'detail', 'texture', 'structure', 'teeth'], { ai: true, hint: 'Cada función guarda sus cambios. El borrador junto a la función activa sólo borra lo de esa función.' }),
   brushTool('wrinkles', 'Arrugas', 'wrinkle', ['wrinkles', 'circles'], { hint: 'Pinta sobre arrugas u ojeras.' }),
   brushTool('skintone', 'Tono de piel', 'skin', ['tone'], {
     autoSkin: true, hint: 'Se detecta la piel automáticamente; ajusta con pincel/borrador.',
     extra: (t, ed, panel) => {
-      panel.append(swatches(['#f6d7c3', '#e8b796', '#d39c7a', '#b97a56', '#8d5a3b', '#5c3a26', '#f2c6b4', '#e0ac69'], t.opts.color, (c) => { t.opts.color = c || '#e8b796'; t.refresh(ed); }));
-      t.params.splice(1, 0, { label: 'Luminosidad', min: -100, max: 100, def: 0, get: () => Math.round(t.opts.bright * 100), set: (v) => { t.opts.bright = v / 100; clearTimeout(t._tt); t._tt = setTimeout(() => t.refresh(ed), 120); } });
+      panel.append(swatches(['#f6d7c3', '#e8b796', '#d39c7a', '#b97a56', '#8d5a3b', '#5c3a26', '#f2c6b4', '#e0ac69'], t.opts.color, (c) => { t.opts.color = c || '#e8b796'; t.effCache = {}; t.refresh(ed); }));
+      t.extraParams = [{ label: 'Luminosidad', min: -100, max: 100, def: 0, get: () => Math.round(t.opts.bright * 100), set: (v) => { t.opts.bright = v / 100; clearTimeout(t._tt); t._tt = setTimeout(() => { t.effCache = {}; t.refresh(ed); }, 120); } }];
     },
   }),
   brushTool('enhanceface', 'Mejorar cara', 'face', ['smooth', 'glow', 'matte', 'detail'], { autoSkin: true, hint: 'Suavizado automático de la piel detectada con IA. Puedes cambiar el efecto o retocar con el pincel.' }),

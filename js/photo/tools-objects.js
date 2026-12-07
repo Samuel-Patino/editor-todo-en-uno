@@ -128,7 +128,7 @@ const drawTool = {
     let d = ed.state.overlays.find((o) => o.type === 'drawing');
     if (!d) { d = newDrawing(); ed.state.overlays.push(d); }
     this.d = d;
-    panel.append(chips([{ id: 'pen', label: '✏️ Lápiz' }, { id: 'marker', label: '🖍 Marcador' }, { id: 'neon', label: '✨ Neón' }, { id: 'erase', label: '⌫ Borrador' }], 'pen', (m) => { this.mode = m; }),
+    panel.append(ed.iconRow([{ id: 'pen', label: 'Lápiz', icon: 'pen' }, { id: 'marker', label: 'Marcador', icon: 'marker' }, { id: 'neon', label: 'Neón', icon: 'sparkle' }, { id: 'erase', label: 'Borrador', icon: 'eraser' }], 'pen', (m) => { this.mode = m; }),
       swatches(SWATCHES, this.color, (c) => { this.color = c || '#fff'; }),
       ed.paramChips([
         { label: 'Grosor', min: 1, max: 80, def: 8, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } },
@@ -166,11 +166,11 @@ function removeTool(id, label, magic) {
     open(ed, panel) {
       this.size = 36; this.strokes = []; this.masks = []; this.auto = !magic;
       this.prevMask = canvas(ed.basePrev.width, ed.basePrev.height);
-      const go = h('button', { class: 'btn pri', onclick: () => this.run(ed) }, magic ? '✨ Borrar selección' : '✨ Borrar ahora');
-      panel.append(
-        magic ? h('div', { class: 'hint' }, 'Toca el objeto o persona que quieras borrar: la IA lo seleccionará. Puedes tocar varios y completar con el pincel.') : h('div', { class: 'hint' }, 'Pinta sobre lo que quieras borrar. Se rellena con el entorno al soltar el dedo.'),
-        magic ? chips([{ id: 'tap', label: '👆 Tocar objeto' }, { id: 'brush', label: '🖌 Pincel' }, { id: 'erase', label: '⌫ Quitar de selección' }], 'tap', (m) => { this.mode = m; }) : '',
-        h('div', { class: 'row', style: { marginTop: '6px' } }, go, h('button', { class: 'btn sm', onclick: () => this.clear(ed) }, 'Limpiar')));
+      if (magic) {
+        const row = ed.iconRow([{ id: 'tap', label: 'Tocar', icon: 'tap' }, { id: 'brush', label: 'Pincel', icon: 'brush' }, { id: 'erase', label: 'Quitar', icon: 'eraser' }], 'tap', (m) => { this.mode = m; });
+        row.append(h('button', { class: 'btn pri sm', style: { flex: 'none', alignSelf: 'center', marginLeft: 'auto' }, onclick: () => this.run(ed) }, '✨ Borrar'));
+        panel.append(row, h('div', { class: 'hint' }, 'Toca el objeto que quieras borrar (puedes tocar varios) y pulsa Borrar.'));
+      } else panel.append(h('div', { class: 'hint' }, 'Pinta sobre lo que quieras borrar: se rellena al soltar el dedo.'));
       this.mode = magic ? 'tap' : 'brush';
       ed.setActionSlider({ label: 'Pincel', min: 6, max: 160, def: 36, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } });
       const self = this; let cur = null;
@@ -246,7 +246,7 @@ const cutoutTool = {
         this.bg = b; this.preview(ed);
       }),
       swatches(['#ffffff', '#000000', '#f2f2f2', '#ffd6e0', '#cfe8ff', '#fff4c2', '#d8f5d0', '#ff3d77', '#7a5cff'], this.color, (c) => { this.color = c || '#fff'; this.bg = 'color'; this.preview(ed); }),
-      chips([{ id: 'erase', label: '⌫ Borrar más' }, { id: 'restore', label: '🖌 Restaurar' }], 'erase', (m) => { this.mode = m; }),
+      ed.iconRow([{ id: 'erase', label: 'Borrar', icon: 'eraser' }, { id: 'restore', label: 'Restaurar', icon: 'brush' }], 'erase', (m) => { this.mode = m; }),
 
       h('div', { class: 'hint' }, 'Refina los bordes con los pinceles. Exporta en PNG para conservar la transparencia.'));
     this.mode = 'erase';

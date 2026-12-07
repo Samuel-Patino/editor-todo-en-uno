@@ -66,8 +66,9 @@ export class PhotoEditor {
     this.topbar = h('div', { class: 'topbar' }, back, h('div', { class: 'grow' }), center, exp);
     // fila de acciones (como en las apps nativas): deshacer · rehacer · control deslizante · comparar
     this.actionSl = h('div', { class: 'as' });
-    this.actionRow = h('div', { class: 'actionrow' }, this.btnUndo, this.btnRedo, this.actionSl, cmp);
-    this.mergeBtn = h('button', { class: 'merge-btn', onclick: () => this.mergeLayers() }, icon('layers'), h('span', {}, 'Fusionar capas'));
+    this.btnReset = h('button', { class: 'tb-btn hidden', title: 'Quitar lo aplicado en esta herramienta', onclick: () => this.resetTool() }, icon('none'));
+    this.actionRow = h('div', { class: 'actionrow' }, this.btnUndo, this.btnRedo, this.btnReset, this.actionSl, cmp);
+    this.mergeBtn = h('button', { class: 'merge-btn hidden', onclick: () => this.mergeLayers() }, icon('layers'), h('span', {}, 'Fusionar capas'));
 
     this.bgC = h('canvas', { class: 'bg' });
     this.glC = h('canvas', { class: 'gl' });
@@ -172,22 +173,37 @@ export class PhotoEditor {
   }
 
   // ---------------- control deslizante de la fila de acciones
-  /** p = {label, min, max, step, def, fmt, get(), set(v)} o null */
-  setActionSlider(p) {
+  /** p = {label, min, max, step, def, fmt, get(), set(v)} o null. list = parámetros elegibles tocando el nombre */
+  setActionSlider(p, list = null) {
     this.actionSl.innerHTML = '';
+    this._paramList = list;
     if (!p) return;
     const inp = h('input', { type: 'range', min: p.min ?? -100, max: p.max ?? 100, step: p.step ?? 1 });
     inp.value = p.get();
     const out = h('span', { class: 'as-val' });
-    const lab = h('span', { class: 'as-label' }, p.label);
+    const multi = list && list.length > 1;
+    const lab = h('button', { class: 'as-label' + (multi ? ' multi' : '') }, p.label, multi ? ' ▾' : '');
     const show = () => { const v = +inp.value; out.textContent = p.fmt ? p.fmt(v) : Math.round(v); out.classList.toggle('changed', v !== (p.def ?? 0)); };
     inp.addEventListener('input', () => { show(); p.set(+inp.value); });
     lab.addEventListener('dblclick', () => { inp.value = p.def ?? 0; show(); p.set(+inp.value); });
+    if (multi) lab.addEventListener('click', (e) => { e.stopPropagation(); this.paramMenu(list, p, lab); });
     show();
     this.actionSl.append(lab, inp, out);
   }
-  /** Fila de parámetros (chips); el elegido se controla con el slider de la fila de acciones */
-  paramChips(params, initial = 0) {
+  /** Menú para elegir qué parámetro controla el slider (Tamaño, Intensidad, Dureza…) */
+  paramMenu(list, cur, anchor) {
+    document.querySelector('.param-menu')?.remove();
+    const r = anchor.getBoundingClientRect();
+    const menu = h('div', { class: 'param-menu', style: { left: r.left + 'px', bottom: innerHeight - r.top + 6 + 'px' } });
+    for (const p of list) menu.append(h('button', { class: p === cur ? 'on' : '', onclick: () => { menu.remove(); this.setActionSlider(p, list); } }, p.label));
+    document.body.append(menu);
+    const close = (e) => { if (!menu.contains(e.target)) { menu.remove(); removeEventListener('pointerdown', close, true); } };
+    setTimeout(() => addEventListener('pointerdown', close, true), 0);
+  }
+  /** Parámetros de la herramienta: se eligen tocando el nombre a la izquierda del slider.
+   *  Con {chips:true} se muestran como fila de botones (p. ej. Cara, con muchos controles). */
+  paramChips(params, initial = 0, { chips = false } = {}) {
+    if (!chips) { if (params.length) this.setActionSlider(params[initial], params); const e = h('span'); e.select = (i) => this.setActionSlider(params[i], params); return e; }
     const box = h('div', { class: 'hscroll params' });
     const sel = (i) => { [...box.children].forEach((b, k) => b.classList.toggle('on', k === i)); this.setActionSlider(params[i]); };
     params.forEach((p, i) => box.append(h('button', { class: 'chip', onclick: () => sel(i) }, p.label)));
@@ -195,6 +211,36 @@ export class PhotoEditor {
     box.select = sel;
     return box;
   }
+  /** Fila compacta de opciones con icono (modos de una herramienta). extraFor(id) añade un botón tras el activo. */
+  iconRow(items, active, onSelect, extraFor) {
+    const row = h('div', { class: 'tabs subtools mini' });
+    const render = (act) => {
+      row.innerHTML = '';
+      for (const it of items) {
+        row.append(h('button', { class: 'tab' + (it.id === act ? ' on' : ''), onclick: () => { if (it.id !== act) { render(it.id); onSelect(it.id); } } }, icon(it.icon), h('span', {}, it.label)));
+        if (it.id === act && extraFor) { const x = extraFor(it.id); if (x) row.append(x); }
+      }
+    };
+    render(active);
+    row.setActive = render;
+    return row;
+  }
+  /** ⊘: quita lo que aplicó la herramienta abierta */
+  async resetTool() {
+    const t = this.tool; if (!t) return;
+    if (t.reset) { t.reset(this); this.requestRender(); return; }
+    if (t.inline) {
+      this.state = cloneState(this.toolSnap);
+      const id = t.id; this.tool = null; this.panel.innerHTML = '';
+      await this.openTool(id);
+      this.requestRender();
+    }
+  }
+  hasLayers() {
+    const st = this.state;
+    return !isAdjIdentity(this.effectiveAdj(st)) || !curvesIdentity(st.curves) || !!st.effect.id || st.overlays.some((o) => o.type !== 'drawing' || o.paths?.length);
+  }
+  updateMergeBtn() { this.mergeBtn.classList.toggle('hidden', !!(this.tool && !this.tool.inline) || !this.hasLayers()); }
 
   // ---------------- fusionar capas
   async mergeLayers() {
@@ -286,7 +332,7 @@ export class PhotoEditor {
     for (const s of ref) if (s.c && !keep.has(s)) s.release(() => s !== this.cur && !this._keep.has(s));
   }
   /** Parchea una zona de la imagen dentro de una herramienta (curar, remover) guardando el antes/después */
-  toolPatch(rect, draw) {
+  toolPatch(rect, draw, tag) {
     if (!this.toolOwned) {
       // copia al escribir: la instantánea original queda intacta para "Cancelar"
       const c = canvas(this.base.width, this.base.height); c.getContext('2d').drawImage(this.base, 0, 0);
@@ -298,7 +344,7 @@ export class PhotoEditor {
     const before = x.getImageData(r.x, r.y, r.w, r.h);
     draw(x);
     const after = x.getImageData(r.x, r.y, r.w, r.h);
-    this.toolUndo.push({ patch: { r, before, after } }); if (this.toolUndo.length > 40) this.toolUndo.shift();
+    this.toolUndo.push({ patch: { r, before, after, tag } }); if (this.toolUndo.length > 40) this.toolUndo.shift();
     this.toolRedo = [];
     this.patchDone(r);
   }
@@ -487,6 +533,7 @@ export class PhotoEditor {
   }
   render() {
     if (!this.base || !this.geo) return;
+    this.updateMergeBtn();
     const src = this.comparing ? this.origPrev : this.toolSrc || this.basePrev;
     this.cmpLabel.classList.toggle('hidden', !this.comparing);
     const p = this.glParams();
@@ -583,12 +630,12 @@ export class PhotoEditor {
     this.panel.innerHTML = '';
     this.panelTitle.textContent = t.label;
     this.setActionSlider(null);
+    this.btnReset.classList.toggle('hidden', !(t.inline || t.reset));
     if (t.inline) {
       // se aplica solo: las pestañas siguen visibles y deshacer lo revierte
       this.panelHead.classList.add('hidden');
       this.tabsBox.classList.remove('hidden');
       this.tabsBox.innerHTML = ''; this.tabsBox.append(this.mainRow(this.activeTab));
-      this.mergeBtn.classList.remove('hidden');
     } else {
       this.panelHead.classList.remove('hidden');
       this.tabsBox.classList.add('hidden');
@@ -623,7 +670,7 @@ export class PhotoEditor {
     this.panelHead.classList.add('hidden');
     this.tabsBox.classList.remove('hidden');
     this.bottom.classList.remove('tool-on');
-    this.mergeBtn.classList.remove('hidden');
+    this.btnReset.classList.add('hidden');
     this.setActionSlider(null);
     this.showMainTabs(this.currentGroup);
     this.layout();

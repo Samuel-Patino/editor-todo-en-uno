@@ -1,5 +1,5 @@
 // Herramientas: Retoque IA, Plantillas, Filtros, Ajustes, HSL, Curvas, Recortar, Efectos, Marcos, Lienzo.
-import { h, slider, chips, swatches, toast, busy, canvas, scaledCanvas, clamp, soonBox, promptText, uid } from '../core/ui.js';
+import { h, slider, chips, swatches, toast, busy, canvas, scaledCanvas, clamp, soonBox, promptText, uid, choose } from '../core/ui.js';
 import { icon } from '../core/icons.js';
 import { sharedRenderer, addAdj, defaultAdj, EFFECTS, EFFECTS_NEED_MIPS, defaultCurves, curveTable } from '../core/gl.js';
 import { FILTERS, FILTER_CATS, getFilter, TEMPLATES, TEMPLATE_CATS, myTemplates, saveMyTemplate, deleteMyTemplate, favTemplates, toggleFav, markUsed, usage, ASPECTS } from '../core/presets.js';
@@ -125,11 +125,12 @@ async function autoCompose(ed) {
 // ---------- Plantillas
 const templatesTool = {
   id: 'templates', label: 'Plantillas', icon: 'template', inline: true,
+  reset(ed) { const s = ed.toolSnap; Object.assign(ed.state, { filter: { ...s.filter }, effect: { ...s.effect }, adj: structuredClone(s.adj), curves: structuredClone(s.curves), frame: { ...s.frame }, canvas: { ...s.canvas }, overlays: s.overlays.slice() }); this.sel = null; ed.layout(); this.rerender && this.rerender(); },
   open(ed, panel) {
     this.cat = 'Para ti';
     this.sel = null;
     const tilesBox = h('div', { class: 'tiles' });
-    const actions = h('div', { class: 'row', style: { marginTop: '4px' } });
+
     const render = () => {
       tilesBox.innerHTML = '';
       const favs = favTemplates();
@@ -148,16 +149,19 @@ const templatesTool = {
         tilesBox.append(tile(t.name, th, this.sel === t.id, () => { this.sel = t.id; applyTemplate(ed, t); render(); }, fav));
       }
     };
-    actions.append(
-      h('button', { class: 'btn sm', onclick: () => { if (!this.sel) return toast('Elige una plantilla'); const on = toggleFav(this.sel); toast(on ? 'Añadida a favoritos ★' : 'Quitada de favoritos'); render(); } }, '★ Favorito'),
-      h('button', { class: 'btn sm', onclick: async () => {
-        const name = await promptText('Nombre de tu plantilla', 'Mi estilo', { multiline: false }); if (!name) return;
-        saveMyTemplate(serializeTemplate(ed, name)); toast('Plantilla guardada'); this.cat = 'Mías'; catChips.setActive('Mías'); render();
-      } }, '＋ Guardar como plantilla'),
-      h('button', { class: 'btn sm', onclick: () => { if (this.sel && this.sel.startsWith('my-')) { deleteMyTemplate(this.sel); this.sel = null; render(); } else toast('Sólo puedes borrar tus plantillas'); } }, 'Borrar mía'),
-    );
+    const edit = async () => {
+      const r = await choose('Editar plantillas', [
+        { id: 'fav', label: '★ Favorito', desc: this.sel ? 'Marcar o quitar la plantilla elegida de Favoritos' : 'Elige primero una plantilla', icon: 'star' },
+        { id: 'save', label: 'Guardar como plantilla', desc: 'Guarda tus ajustes, filtro, marco, textos y stickers actuales', icon: 'plus' },
+        { id: 'del', label: 'Borrar mía', desc: 'Borra la plantilla propia elegida', icon: 'trash' },
+      ]);
+      if (r === 'fav') { if (!this.sel) return toast('Elige una plantilla'); const on = toggleFav(this.sel); toast(on ? 'Añadida a favoritos ★' : 'Quitada de favoritos'); render(); }
+      if (r === 'save') { const name = await promptText('Nombre de tu plantilla', 'Mi estilo', { multiline: false }); if (!name) return; saveMyTemplate(serializeTemplate(ed, name)); toast('Plantilla guardada'); this.cat = 'Mías'; catChips.setActive('Mías'); render(); }
+      if (r === 'del') { if (this.sel && this.sel.startsWith('my-')) { deleteMyTemplate(this.sel); this.sel = null; render(); } else toast('Sólo puedes borrar tus plantillas'); }
+    };
     const catChips = chips(TEMPLATE_CATS, this.cat, (c) => { this.cat = c; render(); });
-    panel.append(catChips, tilesBox, actions);
+    panel.append(h('div', { class: 'catbar' }, catChips, h('button', { class: 'btn sm', onclick: edit }, 'Editar')), tilesBox);
+    this.rerender = render;
     render();
   },
 };
@@ -186,8 +190,11 @@ function applyTemplate(ed, t) {
 }
 
 // ---------- Filtros
+const FAVF = 'eto.favFilters';
+const favFilters = () => new Set(JSON.parse(localStorage.getItem(FAVF) || '[]'));
 const filtersTool = {
   id: 'filters', label: 'Filtros', icon: 'filter', inline: true,
+  reset(ed) { ed.state.filter = { id: 'none', amount: 1 }; this.rerender && this.rerender(); },
   open(ed, panel) {
     let cat = 'Todos';
     const tilesBox = h('div', { class: 'tiles' });
@@ -197,14 +204,27 @@ const filtersTool = {
     const render = () => {
       tilesBox.innerHTML = '';
       const src = thumbSource(ed);
-      for (const f of FILTERS.filter((x) => cat === 'Todos' || x.cat === cat || x.id === 'none')) {
+      const favs = favFilters();
+      const list = cat === 'Favoritos' ? FILTERS.filter((x) => favs.has(x.id)) : FILTERS.filter((x) => (cat === 'Todos' || x.cat === cat) && x.id !== 'none');
+      if (!list.length) tilesBox.append(h('div', { class: 'hint' }, 'Toca Editar › ★ para guardar filtros en Favoritos.'));
+      for (const f of list) {
         tilesBox.append(tile(f.name, renderThumb(src, { adj: addAdj(defaultAdj(), f.adj, 1) }), ed.state.filter.id === f.id, () => {
           ed.state.filter = { id: f.id, amount: ed.state.filter.id === f.id ? ed.state.filter.amount : 1 };
           amt.set(ed.state.filter.amount * 100); ed.requestRender(); render();
-        }));
+        }, favs.has(f.id) ? h('span', { class: 'fav' }, '★') : null));
       }
     };
-    panel.append(chips(FILTER_CATS, cat, (c) => { cat = c; render(); }), tilesBox);
+    const edit = async () => {
+      const cur = ed.state.filter.id;
+      const r = await choose('Editar filtros', [
+        { id: 'fav', label: favFilters().has(cur) ? '☆ Quitar de Favoritos' : '★ Añadir a Favoritos', desc: cur === 'none' ? 'Elige primero un filtro' : 'Filtro actual: ' + getFilter(cur).name, icon: 'star' },
+        { id: 'tpl', label: 'Guardar como plantilla', desc: 'Guarda el filtro y tus ajustes actuales en Plantillas › Mías', icon: 'plus' },
+      ]);
+      if (r === 'fav') { if (cur === 'none') return toast('Elige un filtro'); const f = favFilters(); f.has(cur) ? f.delete(cur) : f.add(cur); localStorage.setItem(FAVF, JSON.stringify([...f])); render(); }
+      if (r === 'tpl') { const name = await promptText('Nombre de tu plantilla', 'Mi estilo', { multiline: false }); if (!name) return; saveMyTemplate(serializeTemplate(ed, name)); toast('Guardada en Plantillas › Mías'); }
+    };
+    panel.append(h('div', { class: 'catbar' }, chips(['Favoritos', ...FILTER_CATS], cat, (c) => { cat = c; render(); }), h('button', { class: 'btn sm', onclick: edit }, 'Editar')), tilesBox);
+    this.rerender = render;
     render();
   },
 };
@@ -444,13 +464,14 @@ const cropTool = {
 // ---------- Efectos
 const effectsTool = {
   id: 'effects', label: 'Efectos', icon: 'effects', inline: true,
+  reset(ed) { ed.state.effect = { ...ed.state.effect, id: 0 }; this.rerender && this.rerender(); },
   open(ed, panel) {
     const tilesBox = h('div', { class: 'tiles' });
     ed.setActionSlider({ label: 'Intensidad', min: 0, max: 100, def: 50, get: () => Math.round(ed.state.effect.amount * 100), set: (v) => { ed.state.effect.amount = v / 100; ed.requestRender(); } });
     const render = () => {
       tilesBox.innerHTML = '';
       const src = thumbSource(ed);
-      for (const e of EFFECTS) {
+      for (const e of EFFECTS.filter((x) => x.id)) {
         tilesBox.append(tile(e.name, renderThumb(src, { effect: e.id ? { id: e.id, amount: 0.6 } : null }), ed.state.effect.id === e.id, () => { ed.state.effect = { ...ed.state.effect, id: e.id }; ed.requestRender(); render(); }));
       }
     };
@@ -458,6 +479,7 @@ const effectsTool = {
       h('input', { type: 'color', value: '#1a0d4d', oninput: (e) => { ed.state.effect.a = hex3(e.target.value); ed.requestRender(); } }),
       h('input', { type: 'color', value: '#ffbf66', oninput: (e) => { ed.state.effect.b = hex3(e.target.value); ed.requestRender(); } }));
     panel.append(tilesBox, colors);
+    this.rerender = render;
     render();
   },
 };
