@@ -130,18 +130,24 @@ const drawTool = {
     this.d = d;
     panel.append(chips([{ id: 'pen', label: '✏️ Lápiz' }, { id: 'marker', label: '🖍 Marcador' }, { id: 'neon', label: '✨ Neón' }, { id: 'erase', label: '⌫ Borrador' }], 'pen', (m) => { this.mode = m; }),
       swatches(SWATCHES, this.color, (c) => { this.color = c || '#fff'; }),
-      slider({ label: 'Grosor', min: 1, max: 80, value: this.size, def: 8, onInput: (v) => { this.size = v; ed.previewBrush(); } }),
-      slider({ label: 'Opacidad', min: 5, max: 100, value: 100, def: 100, onInput: (v) => { this.op = v / 100; } }),
-      h('button', { class: 'btn sm', onclick: () => { d.paths.pop(); ed.requestRender(); } }, '↶ Deshacer trazo'));
+      ed.paramChips([
+        { label: 'Grosor', min: 1, max: 80, def: 8, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } },
+        { label: 'Opacidad', min: 5, max: 100, def: 100, get: () => Math.round(this.op * 100), set: (v) => { this.op = v / 100; } },
+      ]));
+    this.redoP = [];
     const self = this; let cur = null;
     ed.pointerTool = {
-      down(p) { const M = Math.min(ed.geo.SW, ed.geo.SH); cur = { color: self.color, size: (self.size * p.uiScale) / M, opacity: self.op, mode: self.mode, pts: [[p.sx / ed.geo.SW, p.sy / ed.geo.SH]] }; d.paths.push(cur); },
+      down(p) { self.redoP = []; setTimeout(() => ed.updateHistBtns(), 0); const M = Math.min(ed.geo.SW, ed.geo.SH); cur = { color: self.color, size: (self.size * p.uiScale) / M, opacity: self.op, mode: self.mode, pts: [[p.sx / ed.geo.SW, p.sy / ed.geo.SH]] }; d.paths.push(cur); },
       move(p) { if (cur) cur.pts.push([p.sx / ed.geo.SW, p.sy / ed.geo.SH]); },
       up() { cur = null; },
       cancel() { if (cur) { d.paths.pop(); cur = null; } },
     };
   },
   drawUI(ed, ctx, ui) { ed.drawBrush(ctx, ui, this.size / 2); },
+  canUndoLocal() { return this.d?.paths.length > 0; },
+  canRedoLocal() { return this.redoP?.length > 0; },
+  undoLocal(ed) { if (!this.d.paths.length) return false; this.redoP.push(this.d.paths.pop()); ed.requestRender(); return true; },
+  redoLocal(ed) { if (!this.redoP.length) return false; this.d.paths.push(this.redoP.pop()); ed.requestRender(); return true; },
   close(ed) { if (this.d && !this.d.paths.length) ed.state.overlays = ed.state.overlays.filter((o) => o !== this.d); },
 };
 
@@ -163,10 +169,10 @@ function removeTool(id, label, magic) {
       const go = h('button', { class: 'btn pri', onclick: () => this.run(ed) }, magic ? '✨ Borrar selección' : '✨ Borrar ahora');
       panel.append(
         magic ? h('div', { class: 'hint' }, 'Toca el objeto o persona que quieras borrar: la IA lo seleccionará. Puedes tocar varios y completar con el pincel.') : h('div', { class: 'hint' }, 'Pinta sobre lo que quieras borrar. Se rellena con el entorno al soltar el dedo.'),
-        slider({ label: 'Pincel', min: 6, max: 160, value: this.size, def: 36, onInput: (v) => { this.size = v; ed.previewBrush(); } }),
         magic ? chips([{ id: 'tap', label: '👆 Tocar objeto' }, { id: 'brush', label: '🖌 Pincel' }, { id: 'erase', label: '⌫ Quitar de selección' }], 'tap', (m) => { this.mode = m; }) : '',
         h('div', { class: 'row', style: { marginTop: '6px' } }, go, h('button', { class: 'btn sm', onclick: () => this.clear(ed) }, 'Limpiar')));
       this.mode = magic ? 'tap' : 'brush';
+      ed.setActionSlider({ label: 'Pincel', min: 6, max: 160, def: 36, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } });
       const self = this; let cur = null;
       ed.pointerTool = {
         async down(p) {
@@ -241,9 +247,10 @@ const cutoutTool = {
       }),
       swatches(['#ffffff', '#000000', '#f2f2f2', '#ffd6e0', '#cfe8ff', '#fff4c2', '#d8f5d0', '#ff3d77', '#7a5cff'], this.color, (c) => { this.color = c || '#fff'; this.bg = 'color'; this.preview(ed); }),
       chips([{ id: 'erase', label: '⌫ Borrar más' }, { id: 'restore', label: '🖌 Restaurar' }], 'erase', (m) => { this.mode = m; }),
-      slider({ label: 'Pincel', min: 6, max: 160, value: 40, def: 40, onInput: (v) => { this.size = v; ed.previewBrush(); } }),
-      h('div', { class: 'hint' }, 'Detecta personas automáticamente. Refina los bordes con los pinceles. Exporta en PNG para conservar la transparencia.'));
+
+      h('div', { class: 'hint' }, 'Refina los bordes con los pinceles. Exporta en PNG para conservar la transparencia.'));
     this.mode = 'erase';
+    ed.setActionSlider({ label: 'Pincel', min: 6, max: 160, def: 40, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } });
     const self = this; let cur = null;
     ed.pointerTool = {
       down(p) { cur = { erase: self.mode === 'erase', size: (self.size * p.uiScale) / ed.base.width, pts: [[p.nx, p.ny]] }; self.strokes.push(cur); self.preview(ed); },
@@ -308,9 +315,8 @@ const expandTool = {
         else { const [x, y] = a.split(':').map(Number), A = x / y; this.pad = { l: 0, r: 0, t: 0, b: 0 }; if (W / H > A) { const nh = W / A; this.pad.t = this.pad.b = (nh - H) / 2 / H; } else { const nw = H * A; this.pad.l = this.pad.r = (nw - W) / 2 / W; } }
         upd();
       }),
-      slider({ label: 'Ampliar', min: 0, max: 60, value: 15, def: 15, fmt: (v) => v + '%', onInput: (v) => { const k = v / 100; this.pad = { l: k, r: k, t: k, b: k }; upd(); } }),
-      h('div', { class: 'hint' }, 'Amplía la foto y rellena los bordes nuevos con el contenido de la imagen. Tus píxeles originales no se modifican.'),
-      soonBox('Expansión generativa (IA que inventa contenido nuevo) próximamente; hoy el relleno se basa en la propia foto.'));
+      h('div', { class: 'hint' }, 'Los bordes nuevos se rellenan con la propia foto; tus píxeles no se tocan.'));
+    ed.setActionSlider({ label: 'Ampliar', min: 0, max: 60, def: 15, fmt: (v) => v + '%', get: () => Math.round(this.pad.l * 100), set: (v) => { const k = v / 100; this.pad = { l: k, r: k, t: k, b: k }; upd(); } });
     upd();
   },
   dims(W, H) { const p = this.pad; const l = Math.round(W * p.l), r = Math.round(W * p.r), t = Math.round(H * p.t), b = Math.round(H * p.b); return { l, r, t, b, W: W + l + r, H: H + t + b }; },

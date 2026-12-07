@@ -77,15 +77,15 @@ const autoTool = {
       ['face', 'Mejorar cara', 'Suaviza la piel (detecta la piel con IA en el dispositivo)'],
       ['compose', 'Mejorar composición', 'Reencuadre automático según la cara/sujeto'],
     ];
-    const list = h('div', { class: 'opt-list' });
+    const row = h('div', { class: 'hscroll' });
+    const hint = h('div', { class: 'hint' }, 'Toca una opción para activarla o desactivarla.');
     for (const [k, t, d] of items) {
-      const b = h('button', { class: 'opt' + (opts[k] ? ' on' : ''), onclick: () => { opts[k] = !opts[k]; b.classList.toggle('on', opts[k]); this.preview(ed); } },
-        h('div', {}, h('b', {}, (opts[k] ? '✓ ' : '') + t), h('small', {}, d)));
-      b.addEventListener('click', () => { b.querySelector('b').textContent = (opts[k] ? '✓ ' : '') + t; });
-      list.append(b);
+      const b = h('button', { class: 'chip' + (opts[k] ? ' on' : ''), onclick: () => { opts[k] = !opts[k]; b.classList.toggle('on', opts[k]); hint.textContent = d; this.preview(ed); } }, t);
+      row.append(b);
     }
-    list.append(h('div', { class: 'opt', style: { opacity: 0.7 } }, h('div', {}, h('b', {}, 'Remover extraños'), h('small', {}, 'Próximamente: borrar personas del fondo automáticamente. Hoy puedes hacerlo con Remover › Mágico.'))));
-    panel.append(slider({ label: 'Intensidad', min: 0, max: 100, value: 100, def: 100, onInput: (v) => { this.amount = v / 100; this.preview(ed); } }), list);
+    row.append(h('button', { class: 'chip', style: { opacity: 0.55 }, onclick: () => { hint.textContent = 'Remover extraños: próximamente. Hoy puedes hacerlo con Remover › Mágico.'; } }, 'Remover extraños · pronto'));
+    panel.append(row, hint);
+    ed.setActionSlider({ label: 'Intensidad', min: 0, max: 100, def: 100, get: () => Math.round(this.amount * 100), set: (v) => { this.amount = v / 100; this.preview(ed); } });
     this.preview(ed);
   },
   preview(ed) {
@@ -124,7 +124,7 @@ async function autoCompose(ed) {
 
 // ---------- Plantillas
 const templatesTool = {
-  id: 'templates', label: 'Plantillas', icon: 'template',
+  id: 'templates', label: 'Plantillas', icon: 'template', inline: true,
   open(ed, panel) {
     this.cat = 'Para ti';
     this.sel = null;
@@ -187,11 +187,13 @@ function applyTemplate(ed, t) {
 
 // ---------- Filtros
 const filtersTool = {
-  id: 'filters', label: 'Filtros', icon: 'filter',
+  id: 'filters', label: 'Filtros', icon: 'filter', inline: true,
   open(ed, panel) {
     let cat = 'Todos';
     const tilesBox = h('div', { class: 'tiles' });
-    const amt = slider({ label: 'Intensidad', min: 0, max: 100, value: ed.state.filter.amount * 100, def: 100, onInput: (v) => { ed.state.filter.amount = v / 100; ed.requestRender(); } });
+    const amtSlider = () => ed.setActionSlider({ label: 'Intensidad', min: 0, max: 100, def: 100, get: () => Math.round(ed.state.filter.amount * 100), set: (v) => { ed.state.filter.amount = v / 100; ed.requestRender(); } });
+    const amt = { set: () => amtSlider() };
+    amtSlider();
     const render = () => {
       tilesBox.innerHTML = '';
       const src = thumbSource(ed);
@@ -202,54 +204,57 @@ const filtersTool = {
         }));
       }
     };
-    panel.append(chips(FILTER_CATS, cat, (c) => { cat = c; render(); }), tilesBox, amt);
+    panel.append(chips(FILTER_CATS, cat, (c) => { cat = c; render(); }), tilesBox);
     render();
   },
 };
 
-// ---------- Ajustes con sliders
-function adjTool(id, label, ic, keys) {
-  return {
-    id, label, icon: ic,
-    open(ed, panel) {
-      for (const [k, name, min = -100] of keys) {
-        panel.append(slider({ label: name, min, max: 100, value: Math.round((ed.state.adj[k] || 0) * 100), def: 0, onInput: (v) => { ed.state.adj[k] = v / 100; ed.requestRender(); } }));
-      }
-      panel.append(h('div', { class: 'hint' }, 'Doble toque en el nombre para reiniciar. Todos los ajustes son no destructivos y se aplican a resolución completa al exportar.'));
-    },
-  };
-}
-const lightTool = adjTool('light', 'Luz', 'sun', [['brightness', 'Brillo'], ['exposure', 'Exposición'], ['contrast', 'Contraste'], ['highlights', 'Luces'], ['shadows', 'Sombras'], ['whites', 'Blancos'], ['blacks', 'Negros'], ['dehaze', 'Neblina']]);
-const colorTool = adjTool('color', 'Color', 'palette', [['saturation', 'Saturación'], ['vibrance', 'Intensidad'], ['temp', 'Temperatura'], ['tint', 'Tinte'], ['hue', 'Tono']]);
-const detailTool = adjTool('detail', 'Detalle', 'enhance', [['sharpen', 'Nitidez', 0], ['clarity', 'Claridad'], ['denoise', 'Reducir ruido', 0], ['grain', 'Grano', 0], ['vignette', 'Viñeta'], ['fade', 'Desvanecer'], ['glow', 'Brillo difuso', 0]]);
+// ---------- Ajustes individuales (cada uno con un solo slider en la fila de acciones)
+export const ADJ_ITEMS = [
+  ['brightness', 'Brillo', 'sun'], ['exposure', 'Exposición', 'exposure'], ['contrast', 'Contraste', 'contrast'], ['highlights', 'Luces', 'sun'],
+  ['shadows', 'Sombras', 'moon'], ['whites', 'Blancos', 'exposure'], ['blacks', 'Negros', 'moon'], ['saturation', 'Saturación', 'drop'],
+  ['vibrance', 'Intensidad', 'drop'], ['temp', 'Temperatura', 'thermo'], ['tint', 'Tinte', 'palette'], ['hue', 'Tono', 'palette'],
+  ['sharpen', 'Nitidez', 'sharp', 0], ['clarity', 'Claridad', 'enhance'], ['dehaze', 'Neblina', 'haze'], ['denoise', 'Reducir ruido', 'noise', 0],
+  ['grain', 'Grano', 'grain', 0], ['vignette', 'Viñeta', 'vignette'], ['fade', 'Desvanecer', 'haze'], ['glow', 'Brillo difuso', 'sparkle', 0],
+];
+const adjSingles = ADJ_ITEMS.map(([k, label, ic, min = -100]) => ({
+  id: 'adj:' + k, label, icon: ic, inline: true,
+  open(ed, panel) {
+    panel.append(ed.subRow('adjust', this.id));
+    ed.setActionSlider({ label, min, max: 100, def: 0, get: () => Math.round((ed.state.adj[k] || 0) * 100), set: (v) => { ed.state.adj[k] = v / 100; ed.requestRender(); } });
+  },
+}));
 
 const smartFixTool = {
-  id: 'smartfix', label: 'Arreglo inteligente', icon: 'magic',
+  id: 'smartfix', label: 'Arreglo inteligente', icon: 'magic', inline: true,
   open(ed, panel) {
     const a = autoAdjust(analyze(ed.basePrev));
-    const set = (v) => { ed.state.adj = addAdj(ed.toolSnap.adj, a, v); ed.requestRender(); };
-    panel.append(slider({ label: 'Intensidad', min: 0, max: 100, value: 100, def: 100, onInput: (v) => set(v / 100) }),
-      h('div', { class: 'hint' }, 'Analiza el histograma y corrige exposición, balance de blancos, contraste, luces y sombras.'));
-    set(1);
+    let k = 100;
+    const set = (v) => { k = v; ed.state.adj = addAdj(ed.toolSnap.adj, a, v / 100); ed.requestRender(); };
+    panel.append(ed.subRow('adjust', this.id));
+    ed.setActionSlider({ label: 'Auto', min: 0, max: 100, def: 100, get: () => k, set });
+    set(100);
   },
 };
 const enhanceTool = {
-  id: 'enhance', label: 'Mejorar calidad', icon: 'enhance',
+  id: 'enhance', label: 'Mejorar calidad', icon: 'enhance', inline: true,
   open(ed, panel) {
     const base = { sharpen: 0.3, clarity: 0.2, denoise: 0.3, dehaze: 0.05, vibrance: 0.05 };
-    const set = (v) => { ed.state.adj = addAdj(ed.toolSnap.adj, base, v); ed.requestRender(); };
-    panel.append(slider({ label: 'Intensidad', min: 0, max: 100, value: 70, def: 70, onInput: (v) => set(v / 100) }),
-      h('div', { class: 'hint' }, 'Aumenta nitidez y claridad y reduce ruido sin cambiar la resolución.'),
-      soonBox('Súper-resolución con IA (ampliar ×2/×4) próximamente.'));
-    set(0.7);
+    let k = 70;
+    const set = (v) => { k = v; ed.state.adj = addAdj(ed.toolSnap.adj, base, v / 100); ed.requestRender(); };
+    panel.append(ed.subRow('adjust', this.id), h('div', { class: 'hint' }, 'Nitidez, claridad y menos ruido, sin cambiar la resolución. Súper-resolución IA: próximamente.'));
+    ed.setActionSlider({ label: 'Mejorar', min: 0, max: 100, def: 70, get: () => k, set });
+    set(70);
   },
 };
 const flashTool = {
-  id: 'flash', label: 'Flash', icon: 'flash',
+  id: 'flash', label: 'Flash', icon: 'flash', inline: true,
   open(ed, panel) {
-    const set = (v) => { ed.state.adj = addAdj(ed.toolSnap.adj, { exposure: 0.12, shadows: 0.55, highlights: -0.2, vibrance: 0.1, clarity: 0.05 }, v); ed.requestRender(); };
-    panel.append(slider({ label: 'Luz de relleno', min: 0, max: 100, value: 50, def: 50, onInput: (v) => set(v / 100) }), h('div', { class: 'hint' }, 'Ilumina sombras y caras a contraluz, como un flash suave.'));
-    set(0.5);
+    let k = 50;
+    const set = (v) => { k = v; ed.state.adj = addAdj(ed.toolSnap.adj, { exposure: 0.12, shadows: 0.55, highlights: -0.2, vibrance: 0.1, clarity: 0.05 }, v / 100); ed.requestRender(); };
+    panel.append(ed.subRow('adjust', this.id));
+    ed.setActionSlider({ label: 'Flash', min: 0, max: 100, def: 50, get: () => k, set });
+    set(50);
   },
 };
 
@@ -257,27 +262,24 @@ const flashTool = {
 const HSL_NAMES = ['Rojo', 'Naranja', 'Amarillo', 'Verde', 'Aguamarina', 'Azul', 'Morado', 'Magenta'];
 const HSL_COLORS = ['#ff3b30', '#ff9500', '#ffcc00', '#34c759', '#00c7be', '#007aff', '#8e44ff', '#ff2d95'];
 const hslTool = {
-  id: 'hsl', label: 'HSL', icon: 'palette',
+  id: 'hsl', label: 'HSL', icon: 'palette', inline: true,
   open(ed, panel) {
-    let ci = 0;
-    const sl = h('div');
+    let ci = 0, pj = 0;
     const sw = h('div', { class: 'swatches' });
-    const renderSw = () => { sw.innerHTML = ''; HSL_COLORS.forEach((c, i) => sw.append(h('button', { class: 'sw' + (i === ci ? ' on' : ''), style: { background: c }, title: HSL_NAMES[i], onclick: () => { ci = i; renderSw(); renderSl(); } }))); };
-    const renderSl = () => {
-      sl.innerHTML = '';
-      ['Tono', 'Saturación', 'Luminosidad'].forEach((n, j) => sl.append(slider({ label: `${n}`, value: Math.round(ed.state.adj.hsl[ci][j] * 100), onInput: (v) => { ed.state.adj.hsl[ci][j] = v / 100; ed.requestRender(); } })));
-      sl.prepend(h('div', { class: 'hint' }, 'Color: ' + HSL_NAMES[ci]));
-    };
-    panel.append(sw, sl); renderSw(); renderSl();
+    const params = ['Tono', 'Saturación', 'Luminosidad'].map((n, j) => ({ label: n, min: -100, max: 100, def: 0, get: () => Math.round(ed.state.adj.hsl[ci][j] * 100), set: (v) => { ed.state.adj.hsl[ci][j] = v / 100; ed.requestRender(); } }));
+    const pc = ed.paramChips(params, 0);
+    pc.addEventListener('click', () => { pj = [...pc.children].findIndex((b) => b.classList.contains('on')); });
+    const renderSw = () => { sw.innerHTML = ''; HSL_COLORS.forEach((c, i) => sw.append(h('button', { class: 'sw' + (i === ci ? ' on' : ''), style: { background: c }, title: HSL_NAMES[i], onclick: () => { ci = i; renderSw(); pc.select(Math.max(0, pj)); } }))); };
+    panel.append(sw, pc); renderSw();
   },
 };
 
 // ---------- Curvas
 const curvesTool = {
-  id: 'curves', label: 'Curvas', icon: 'reshape',
+  id: 'curves', label: 'Curvas', icon: 'reshape', inline: true,
   open(ed, panel) {
     let ch = 'rgb';
-    const S = 240;
+    const S = 130;
     const cv = h('canvas', { width: S * 2, height: S * 2, style: { width: S + 'px', height: S + 'px', background: '#111', borderRadius: '10px', touchAction: 'none', display: 'block', margin: '4px auto' } });
     const ctx = cv.getContext('2d');
     const col = { rgb: '#fff', r: '#ff453a', g: '#32d74b', b: '#0a84ff' };
@@ -319,8 +321,7 @@ const curvesTool = {
       h('button', { class: 'btn sm', onclick: () => { ed.state.curves[ch] = [[0, 0.08], [0.5, 0.52], [1, 0.94]]; draw(); ed.requestRender(); } }, 'Mate'),
       h('button', { class: 'btn sm', onclick: () => { ed.state.curves[ch] = [[0, 0], [1, 1]]; draw(); ed.requestRender(); } }, 'Reiniciar canal'),
       h('button', { class: 'btn sm', onclick: () => { ed.state.curves = defaultCurves(); draw(); ed.requestRender(); } }, 'Reiniciar todo'));
-    panel.append(chips([{ id: 'rgb', label: 'RGB' }, { id: 'r', label: 'Rojo' }, { id: 'g', label: 'Verde' }, { id: 'b', label: 'Azul' }], ch, (c) => { ch = c; draw(); }), cv, presets,
-      h('div', { class: 'hint' }, 'Toca para añadir puntos, arrastra para moverlos, doble toque para borrar.'));
+    panel.append(chips([{ id: 'rgb', label: 'RGB' }, { id: 'r', label: 'Rojo' }, { id: 'g', label: 'Verde' }, { id: 'b', label: 'Azul' }], ch, (c) => { ch = c; draw(); }), cv, presets);
     draw();
   },
 };
@@ -341,8 +342,8 @@ const cropTool = {
         h('button', { class: 'btn sm', onclick: () => { this.rot = (this.rot + 90) % 360; this.update(ed, true); } }, '⟳ 90°'),
         h('button', { class: 'btn sm', onclick: () => { this.flipH = !this.flipH; this.update(ed); } }, '⇋ Voltear H'),
         h('button', { class: 'btn sm', onclick: () => { this.flipV = !this.flipV; this.update(ed); } }, '⇵ Voltear V')),
-      slider({ label: 'Enderezar', min: -45, max: 45, step: 0.5, value: 0, def: 0, fmt: (v) => v + '°', onInput: (v) => { this.straight = v; this.update(ed, true); } }),
-      h('div', { class: 'hint' }, 'Recortar, rotar 90° y voltear no pierden calidad (copia exacta de píxeles). Enderezar requiere re-muestreo de alta calidad.'));
+      h('div', { class: 'hint' }, 'Recortar, rotar 90° y voltear no pierden calidad. Enderezar (slider de arriba) re-muestrea en alta calidad.'));
+    ed.setActionSlider({ label: 'Enderezar', min: -45, max: 45, step: 0.5, def: 0, fmt: (v) => v + '°', get: () => this.straight, set: (v) => { this.straight = v; this.update(ed, true); } });
     ed.pointerTool = this.pointer(ed);
   },
   setRatio(ed, id) {
@@ -442,10 +443,10 @@ const cropTool = {
 
 // ---------- Efectos
 const effectsTool = {
-  id: 'effects', label: 'Efectos', icon: 'effects',
+  id: 'effects', label: 'Efectos', icon: 'effects', inline: true,
   open(ed, panel) {
     const tilesBox = h('div', { class: 'tiles' });
-    const amt = slider({ label: 'Intensidad', min: 0, max: 100, value: Math.round(ed.state.effect.amount * 100), def: 50, onInput: (v) => { ed.state.effect.amount = v / 100; ed.requestRender(); } });
+    ed.setActionSlider({ label: 'Intensidad', min: 0, max: 100, def: 50, get: () => Math.round(ed.state.effect.amount * 100), set: (v) => { ed.state.effect.amount = v / 100; ed.requestRender(); } });
     const render = () => {
       tilesBox.innerHTML = '';
       const src = thumbSource(ed);
@@ -456,7 +457,7 @@ const effectsTool = {
     const colors = h('div', { class: 'row' }, h('span', { class: 'hint' }, 'Duotono:'),
       h('input', { type: 'color', value: '#1a0d4d', oninput: (e) => { ed.state.effect.a = hex3(e.target.value); ed.requestRender(); } }),
       h('input', { type: 'color', value: '#ffbf66', oninput: (e) => { ed.state.effect.b = hex3(e.target.value); ed.requestRender(); } }));
-    panel.append(tilesBox, amt, colors);
+    panel.append(tilesBox, colors);
     render();
   },
 };
@@ -465,7 +466,7 @@ const hex3 = (hx) => { const n = parseInt(hx.slice(1), 16); return [(n >> 16) / 
 // ---------- Marcos
 const FRAMES = [{ id: 'none', name: 'Ninguno', e: '∅' }, { id: 'border', name: 'Borde', e: '▢' }, { id: 'polaroid', name: 'Polaroid', e: '🖼️' }, { id: 'film', name: 'Película', e: '🎞️' }, { id: 'rounded', name: 'Redondeado', e: '⬜' }, { id: 'shadow', name: 'Tarjeta', e: '🃏' }];
 const framesTool = {
-  id: 'frames', label: 'Marcos', icon: 'frame',
+  id: 'frames', label: 'Marcos', icon: 'frame', inline: true,
   open(ed, panel) {
     const tilesBox = h('div', { class: 'tiles' });
     const render = () => {
@@ -473,16 +474,15 @@ const framesTool = {
       for (const f of FRAMES) tilesBox.append(tile(f.name, f.e, ed.state.frame.id === f.id, () => { ed.state.frame.id = f.id; if (f.id === 'shadow' && !ed.state.canvas.aspect) { ed.state.canvas.bg = 'color'; ed.state.canvas.color = '#f2f2f2'; } ed.layout(); render(); }));
     };
     panel.append(tilesBox,
-      swatches(['#ffffff', '#000000', '#f3e6c8', '#ffd6e0', '#cfe8ff', '#d8f5d0', '#b3001b', '#1f3b73'], ed.state.frame.color, (c) => { ed.state.frame.color = c || '#fff'; ed.requestRender(); }),
-      slider({ label: 'Grosor', min: 1, max: 20, value: Math.round(ed.state.frame.size * 100), def: 4, onInput: (v) => { ed.state.frame.size = v / 100; ed.layout(); } }),
-      h('div', { class: 'hint' }, 'El marco se añade alrededor: la foto mantiene su resolución completa.'));
+      swatches(['#ffffff', '#000000', '#f3e6c8', '#ffd6e0', '#cfe8ff', '#d8f5d0', '#b3001b', '#1f3b73'], ed.state.frame.color, (c) => { ed.state.frame.color = c || '#fff'; ed.requestRender(); }));
+    ed.setActionSlider({ label: 'Grosor', min: 1, max: 20, def: 4, get: () => Math.round(ed.state.frame.size * 100), set: (v) => { ed.state.frame.size = v / 100; ed.layout(); } });
     render();
   },
 };
 
 // ---------- Lienzo (formato y fondo)
 const canvasTool = {
-  id: 'canvas', label: 'Lienzo', icon: 'canvas',
+  id: 'canvas', label: 'Lienzo', icon: 'canvas', inline: true,
   open(ed, panel) {
     const c = ed.state.canvas;
     const bgChips = chips([{ id: 'color', label: 'Color' }, { id: 'blur', label: 'Desenfocado' }, { id: 'image', label: 'Imagen' }], c.bg, async (id) => {
@@ -496,16 +496,15 @@ const canvasTool = {
     panel.append(
       chips(ASPECTS, c.aspect, (id) => { c.aspect = id; ed.layout(); }),
       bgChips,
-      swatches(['#ffffff', '#000000', '#f2f2f2', '#ffd6e0', '#cfe8ff', '#fff4c2', '#d8f5d0', '#2b2b2b'], c.color, (col) => { c.color = col || '#fff'; c.bg = 'color'; bgChips.setActive('color'); ed.requestRender(); }),
-      slider({ label: 'Margen', min: 0, max: 30, value: Math.round(c.margin * 100), def: 0, onInput: (v) => { c.margin = v / 100; ed.layout(); } }),
-      h('div', { class: 'hint' }, 'El lienzo se amplía alrededor de la foto, que conserva todos sus píxeles originales.'));
+      swatches(['#ffffff', '#000000', '#f2f2f2', '#ffd6e0', '#cfe8ff', '#fff4c2', '#d8f5d0', '#2b2b2b'], c.color, (col) => { c.color = col || '#fff'; c.bg = 'color'; bgChips.setActive('color'); ed.requestRender(); }));
+    ed.setActionSlider({ label: 'Margen', min: 0, max: 30, def: 0, get: () => Math.round(c.margin * 100), set: (v) => { c.margin = v / 100; ed.layout(); } });
   },
 };
 
 const selectTool = {
-  id: 'select', label: 'Seleccionar', icon: 'select', history: false,
+  id: 'select', label: 'Seleccionar', icon: 'select', history: false, inline: true,
   open(ed, panel) { panel.append(soonBox('Próximamente: selecciona sujeto, cielo o fondo con IA para aplicar ajustes sólo a esa zona. De momento puedes usar los pinceles de Retoques › Pincel.')); },
 };
 
-export const basicTools = [autoTool, templatesTool, filtersTool, lightTool, colorTool, detailTool, smartFixTool, enhanceTool, flashTool, hslTool, curvesTool, cropTool, effectsTool, framesTool, canvasTool, selectTool];
+export const basicTools = [autoTool, templatesTool, filtersTool, ...adjSingles, smartFixTool, enhanceTool, flashTool, hslTool, curvesTool, cropTool, effectsTool, framesTool, canvasTool, selectTool];
 export { icon };

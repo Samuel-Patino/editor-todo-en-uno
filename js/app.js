@@ -11,6 +11,19 @@ window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); defe
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
 const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent));
 
+// iOS (app instalada): a veces la ventana es más corta que la pantalla y queda una franja vacía abajo.
+// Forzamos que la app ocupe toda la pantalla.
+function fitScreen() {
+  if (!isIOS || !isStandalone()) return;
+  const portrait = innerHeight >= innerWidth;
+  const full = portrait ? Math.max(screen.height, screen.width) : Math.min(screen.height, screen.width);
+  if (full > innerHeight + 2) { app.style.bottom = 'auto'; app.style.height = full + 'px'; }
+  else { app.style.bottom = ''; app.style.height = ''; }
+}
+fitScreen();
+addEventListener('resize', fitScreen);
+addEventListener('orientationchange', () => setTimeout(fitScreen, 300));
+
 // En localhost (desarrollo) no se registra el SW salvo con ?sw, para no servir versiones antiguas en caché.
 const devHost = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && !/[?&]sw/.test(location.search);
 if ('serviceWorker' in navigator && location.protocol !== 'file:' && !devHost) {

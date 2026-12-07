@@ -6,7 +6,7 @@ import { Snap, PIXEL_BUDGET } from './snap.js';
 import { saveSession, clearSession, serializeState, deserializeState } from '../core/session.js';
 import { getFilter, aspectValue } from '../core/presets.js';
 import { OverlayController, drawObj } from '../core/overlay.js';
-import { basicTools } from './tools-basic.js';
+import { basicTools, ADJ_ITEMS } from './tools-basic.js';
 import { beautyTools } from './tools-beauty.js';
 import { objectTools } from './tools-objects.js';
 
@@ -63,14 +63,18 @@ export class PhotoEditor {
     cmp.addEventListener('pointerdown', startCmp); cmp.addEventListener('pointerup', endCmp); cmp.addEventListener('pointerleave', endCmp);
     const exp = h('button', { class: 'btn-export', onclick: () => this.exportDialog() }, 'Exportar');
     const center = h('button', { class: 'tb-btn', title: 'Centrar / recuperar imagen', onclick: () => this.recover(true) }, icon('center'));
-    this.topbar = h('div', { class: 'topbar' }, back, h('div', { class: 'grow' }), center, this.btnUndo, this.btnRedo, cmp, exp);
+    this.topbar = h('div', { class: 'topbar' }, back, h('div', { class: 'grow' }), center, exp);
+    // fila de acciones (como en las apps nativas): deshacer · rehacer · control deslizante · comparar
+    this.actionSl = h('div', { class: 'as' });
+    this.actionRow = h('div', { class: 'actionrow' }, this.btnUndo, this.btnRedo, this.actionSl, cmp);
+    this.mergeBtn = h('button', { class: 'merge-btn', onclick: () => this.mergeLayers() }, icon('layers'), h('span', {}, 'Fusionar capas'));
 
     this.bgC = h('canvas', { class: 'bg' });
     this.glC = h('canvas', { class: 'gl' });
     this.ovC = h('canvas', { class: 'ov' });
     this.stage = h('div', { class: 'stage' }, this.bgC, this.glC, this.ovC);
     this.cmpLabel = h('div', { class: 'compare-label hidden' }, 'Original');
-    this.wrap = h('div', { class: 'stage-wrap checker' }, this.stage, this.cmpLabel);
+    this.wrap = h('div', { class: 'stage-wrap checker' }, this.stage, this.cmpLabel, this.mergeBtn);
     this.gl = new GLRenderer(this.glC);
     this.gl.onRestore = () => { this._texKey = null; this.requestRender(); };
     this._vis = () => { if (document.visibilityState === 'visible') setTimeout(() => this.recover(false), 300); };
@@ -82,7 +86,7 @@ export class PhotoEditor {
       h('button', { class: 'tb-btn', onclick: () => this.closeTool(true) }, icon('check')));
     this.panel = h('div', { class: 'panel' });
     this.tabsBox = h('div');
-    this.bottom = h('div', { class: 'bottom' }, this.panel, this.panelHead, this.tabsBox);
+    this.bottom = h('div', { class: 'bottom' }, this.actionRow, this.panel, this.panelHead, this.tabsBox);
     this.root.append(this.topbar, this.wrap, this.bottom);
     this.showMainTabs();
 
@@ -113,10 +117,10 @@ export class PhotoEditor {
         { id: 'brush', label: 'Pincel', icon: 'brush' },
       ],
       adjust: [
-        { id: 'crop', label: 'Recortar', icon: 'crop' }, { id: 'select', label: 'Seleccionar', icon: 'select' }, { id: 'smartfix', label: 'Arreglo inteligente', icon: 'magic' },
-        { id: 'light', label: 'Luz', icon: 'sun' }, { id: 'color', label: 'Color', icon: 'palette' }, { id: 'detail', label: 'Detalle', icon: 'enhance' },
+        { id: 'smartfix', label: 'Auto', icon: 'magic' }, ...ADJ_ITEMS.map(([k, label, ic]) => ({ id: 'adj:' + k, label, icon: ic })),
+        { id: 'hsl', label: 'HSL', icon: 'palette' }, { id: 'curves', label: 'Curvas', icon: 'reshape' }, { id: 'crop', label: 'Recortar', icon: 'crop' },
         { id: 'enhance', label: 'Mejorar calidad', icon: 'enhance' }, { id: 'enhanceface', label: 'Mejorar cara', icon: 'face' }, { id: 'flash', label: 'Flash', icon: 'flash' },
-        { id: 'deshine', label: 'Quitar brillo', icon: 'skin' }, { id: 'hsl', label: 'HSL', icon: 'palette' }, { id: 'curves', label: 'Curvas', icon: 'reshape' },
+        { id: 'deshine', label: 'Quitar brillo', icon: 'skin' }, { id: 'select', label: 'Seleccionar', icon: 'select', soon: true },
       ],
       create: [{ id: 'text', label: 'Texto', icon: 'text' }, { id: 'stickers', label: 'Stickers', icon: 'sticker' }, { id: 'draw', label: 'Dibujar', icon: 'brush' }],
       layout: [{ id: 'frames', label: 'Marcos', icon: 'frame' }, { id: 'canvas', label: 'Lienzo', icon: 'canvas' }, { id: 'crop', label: 'Recortar', icon: 'crop' }],
@@ -127,22 +131,95 @@ export class PhotoEditor {
       ],
     };
   }
-  /** Barra inferior: fila de herramientas (iconos) del grupo activo + pestañas de texto */
+  /** Fila de herramientas (iconos) de un grupo; activeId resaltado */
+  subRow(group, activeId) {
+    const sub = h('div', { class: 'tabs subtools' });
+    let act = null;
+    for (const it of this.groups()[group]) {
+      const b = h('button', { class: 'tab' + (it.id === activeId ? ' on' : ''), onclick: () => this.openTool(it.id) }, icon(it.icon), h('span', {}, it.label), it.soon ? h('span', { class: 'soon' }, 'pronto') : null);
+      if (it.id === activeId) act = b;
+      sub.append(b);
+    }
+    if (act) requestAnimationFrame(() => { sub.scrollLeft = act.offsetLeft - sub.clientWidth / 2 + act.clientWidth / 2; });
+    return sub;
+  }
+  /** Pestañas de texto inferiores */
+  mainRow(activeTab) {
+    const main = h('div', { class: 'ttabs' });
+    for (const t of this.mainTabs()) {
+      const on = t.id === activeTab;
+      const b = h('button', { class: 'ttab' + (on ? ' on' : ''), onclick: () => this.onMainTab(t.id) }, t.label);
+      main.append(b);
+      if (on) requestAnimationFrame(() => { main.scrollLeft = b.offsetLeft - main.clientWidth / 2 + b.clientWidth / 2; });
+    }
+    return main;
+  }
+  async onMainTab(id) {
+    if (this.tool) { if (!this.tool.inline) return; await this.closeTool(true); }
+    if (id.startsWith('g:')) this.showMainTabs(id.slice(2)); else this.openTool(id);
+  }
+  /** Barra inferior: fila de herramientas del grupo activo + pestañas de texto */
   showMainTabs(group = this.currentGroup || 'beauty') {
     this.currentGroup = group;
     this.tabsBox.innerHTML = '';
-    const sub = h('div', { class: 'tabs subtools' });
-    for (const it of this.groups()[group]) sub.append(h('button', { class: 'tab', onclick: () => this.openTool(it.id) }, icon(it.icon), h('span', {}, it.label), it.soon ? h('span', { class: 'soon' }, 'pronto') : null));
-    const main = h('div', { class: 'ttabs' });
-    for (const t of this.mainTabs()) {
-      const on = t.id === 'g:' + group;
-      const b = h('button', { class: 'ttab' + (on ? ' on' : ''), onclick: () => { if (t.id.startsWith('g:')) this.showMainTabs(t.id.slice(2)); else this.openTool(t.id); } }, t.label);
-      main.append(b);
-      if (on) requestAnimationFrame(() => b.scrollIntoView({ inline: 'center', block: 'nearest' }));
-    }
-    this.tabsBox.append(sub, main);
+    this.tabsBox.append(this.subRow(group), this.mainRow('g:' + group));
   }
   showGroup(g) { this.showMainTabs(g); }
+  groupOf(id) {
+    const gs = this.groups();
+    if (this.currentGroup && gs[this.currentGroup].some((t) => t.id === id)) return this.currentGroup;
+    return Object.keys(gs).find((g) => gs[g].some((t) => t.id === id)) || null;
+  }
+
+  // ---------------- control deslizante de la fila de acciones
+  /** p = {label, min, max, step, def, fmt, get(), set(v)} o null */
+  setActionSlider(p) {
+    this.actionSl.innerHTML = '';
+    if (!p) return;
+    const inp = h('input', { type: 'range', min: p.min ?? -100, max: p.max ?? 100, step: p.step ?? 1 });
+    inp.value = p.get();
+    const out = h('span', { class: 'as-val' });
+    const lab = h('span', { class: 'as-label' }, p.label);
+    const show = () => { const v = +inp.value; out.textContent = p.fmt ? p.fmt(v) : Math.round(v); out.classList.toggle('changed', v !== (p.def ?? 0)); };
+    inp.addEventListener('input', () => { show(); p.set(+inp.value); });
+    lab.addEventListener('dblclick', () => { inp.value = p.def ?? 0; show(); p.set(+inp.value); });
+    show();
+    this.actionSl.append(lab, inp, out);
+  }
+  /** Fila de parámetros (chips); el elegido se controla con el slider de la fila de acciones */
+  paramChips(params, initial = 0) {
+    const box = h('div', { class: 'hscroll params' });
+    const sel = (i) => { [...box.children].forEach((b, k) => b.classList.toggle('on', k === i)); this.setActionSlider(params[i]); };
+    params.forEach((p, i) => box.append(h('button', { class: 'chip', onclick: () => sel(i) }, p.label)));
+    if (params.length) sel(initial);
+    box.select = sel;
+    return box;
+  }
+
+  // ---------------- fusionar capas
+  async mergeLayers() {
+    if (this.tool) { if (!this.tool.inline) return toast('Termina primero la herramienta abierta (✓)'); await this.closeTool(true); }
+    const st = this.state;
+    const adj = this.effectiveAdj(st);
+    if (isAdjIdentity(adj) && curvesIdentity(st.curves) && !st.effect.id && !st.overlays.length) return toast('No hay capas ni ajustes que fusionar');
+    const b = busy('Fusionando capas…');
+    try {
+      await new Promise((r) => setTimeout(r, 20));
+      const base = this.base;
+      let out = this.renderAdjustedFull(st, base);
+      if (out === base) { out = canvas(base.width, base.height); out.getContext('2d').drawImage(base, 0, 0); }
+      if (st.overlays.length) {
+        const geo = this.computeGeo(base.width, base.height), x = out.getContext('2d');
+        x.save(); x.translate(-geo.img.x, -geo.img.y);
+        for (const o of st.overlays) drawObj(x, o, geo.SW, geo.SH);
+        x.restore();
+      }
+      st.adj = defaultAdj(); st.filter = { id: 'none', amount: 1 }; st.effect = { id: 0, amount: 0.5 }; st.curves = defaultCurves(); st.overlays = [];
+      this.ov.select(null);
+      this.setBase(out, { label: 'Fusionar capas' });
+      toast('Ajustes, filtros, textos y stickers fusionados en la imagen');
+    } catch (e) { toast('Error: ' + e.message); } finally { b.close(); }
+  }
 
   // ---------------- carga
   async load(file) {
@@ -489,10 +566,14 @@ export class PhotoEditor {
   }
 
   // ---------------- herramientas
-  openTool(id) {
+  async openTool(id) {
     const t = this.tools.find((x) => x.id === id);
     if (!t) return toast('Próximamente');
-    if (this.tool) this.closeTool(false);
+    if (this.tool) { if (this.tool.inline) await this.closeTool(true); else await this.closeTool(false); }
+    const isMain = this.mainTabs().some((m) => m.id === id);
+    const g = isMain ? null : this.groupOf(id);
+    if (g) this.currentGroup = g;
+    this.activeTab = isMain ? id : 'g:' + (g || this.currentGroup);
     this.ov.select(null);
     this.tool = t;
     this.toolSnap = cloneState(this.state);
@@ -501,10 +582,21 @@ export class PhotoEditor {
     this.updateHistBtns();
     this.panel.innerHTML = '';
     this.panelTitle.textContent = t.label;
-    this.panelHead.classList.remove('hidden');
-    this.tabsBox.classList.add('hidden');
+    this.setActionSlider(null);
+    if (t.inline) {
+      // se aplica solo: las pestañas siguen visibles y deshacer lo revierte
+      this.panelHead.classList.add('hidden');
+      this.tabsBox.classList.remove('hidden');
+      this.tabsBox.innerHTML = ''; this.tabsBox.append(this.mainRow(this.activeTab));
+      this.mergeBtn.classList.remove('hidden');
+    } else {
+      this.panelHead.classList.remove('hidden');
+      this.tabsBox.classList.add('hidden');
+      this.mergeBtn.classList.add('hidden');
+    }
     this.bottom.classList.add('tool-on');
-    try { t.open(this, this.panel); } catch (e) { console.error(e); toast('Error: ' + e.message); }
+    try { await t.open(this, this.panel); } catch (e) { console.error(e); toast('Error: ' + e.message); }
+    this.updateHistBtns();
     this.layout();
   }
   async closeTool(apply) {
@@ -519,7 +611,8 @@ export class PhotoEditor {
         if (this.toolBase0 && this.cur !== this.toolBase0) { await this.toolBase0.canvas(); this.setCur(this.toolBase0); }
       }
       if (t.close) t.close(this);
-      if (apply && t.history !== false) this.commit(t.label);
+      const changed = !t.inline || this.cur !== this.toolBase0 || JSON.stringify({ ...this.state, overlays: this.state.overlays.length }) !== JSON.stringify({ ...this.toolSnap, overlays: this.toolSnap.overlays.length }) || this.state.overlays.length !== this.toolSnap.overlays.length;
+      if (apply && t.history !== false && changed) this.commit(t.label);
     } catch (e) { console.error(e); toast('Error: ' + e.message, 4000); }
     this._closing = false;
     this.tool = null; this.toolSrc = null; this.toolDims = null; this.disp = null; this.pointerTool = null; this.plainStage = false; this.hideOverlays = false;
@@ -530,6 +623,9 @@ export class PhotoEditor {
     this.panelHead.classList.add('hidden');
     this.tabsBox.classList.remove('hidden');
     this.bottom.classList.remove('tool-on');
+    this.mergeBtn.classList.remove('hidden');
+    this.setActionSlider(null);
+    this.showMainTabs(this.currentGroup);
     this.layout();
   }
 
@@ -579,10 +675,19 @@ export class PhotoEditor {
     this.tool && this.tool.onBaseChange && this.tool.onBaseChange(this);
     this.updateHistBtns();
   }
-  undo() { if (this.tool) return this._toolStep(this.toolUndo, this.toolRedo); if (this.hIndex > 0) return this.restore(this.hIndex - 1); }
-  redo() { if (this.tool) return this._toolStep(this.toolRedo, this.toolUndo); if (this.hIndex < this.history.length - 1) return this.restore(this.hIndex + 1); }
+  async undo() {
+    if (this.tool && this.tool.inline) { const id = this.tool.id; await this.closeTool(true); if (this.hIndex > 0) await this.restore(this.hIndex - 1); return this.openTool(id); }
+    if (this.tool) { if (this.tool.undoLocal && this.tool.undoLocal(this)) return this.updateHistBtns(); return this._toolStep(this.toolUndo, this.toolRedo); }
+    if (this.hIndex > 0) return this.restore(this.hIndex - 1);
+  }
+  async redo() {
+    if (this.tool && this.tool.inline) { const id = this.tool.id; await this.closeTool(true); if (this.hIndex < this.history.length - 1) await this.restore(this.hIndex + 1); return this.openTool(id); }
+    if (this.tool) { if (this.tool.redoLocal && this.tool.redoLocal(this)) return this.updateHistBtns(); return this._toolStep(this.toolRedo, this.toolUndo); }
+    if (this.hIndex < this.history.length - 1) return this.restore(this.hIndex + 1);
+  }
   updateHistBtns() {
-    if (this.tool) { this.btnUndo.disabled = !this.toolUndo?.length; this.btnRedo.disabled = !this.toolRedo?.length; return; }
+    if (this.tool && this.tool.inline) { this.btnUndo.disabled = false; this.btnRedo.disabled = this.hIndex >= this.history.length - 1; return; }
+    if (this.tool) { this.btnUndo.disabled = !(this.toolUndo?.length || this.tool.canUndoLocal?.()); this.btnRedo.disabled = !(this.toolRedo?.length || this.tool.canRedoLocal?.()); return; }
     this.btnUndo.disabled = this.hIndex <= 0; this.btnRedo.disabled = this.hIndex >= this.history.length - 1;
   }
 

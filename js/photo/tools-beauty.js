@@ -33,15 +33,14 @@ function faceWarpTool(id, label, ic, groups, note) {
       });
       const fs = faceSelector(ed, faces, (v) => { this.sel = v; rebuild(); });
       if (fs) panel.append(fs);
-      const sub = groups.length > 1 ? h('div') : null;
       const sliders = h('div');
       const renderG = (g) => {
         sliders.innerHTML = '';
-        for (const [k, name] of FACE_SLIDERS[g]) sliders.append(slider({ label: name, value: Math.round((this.vals[k] || 0) * 100), onInput: (v) => { this.vals[k] = v / 100; rebuild(); } }));
+        sliders.append(ed.paramChips(FACE_SLIDERS[g].map(([k, name]) => ({ label: name, min: -100, max: 100, def: 0, get: () => Math.round((this.vals[k] || 0) * 100), set: (v) => { this.vals[k] = v / 100; rebuild(); } }))));
       };
-      if (sub) panel.append(chips(groups.map((g) => ({ id: g, label: { cara: 'Cara', ojos: 'Ojos', nariz: 'Nariz', cejas: 'Cejas', boca: 'Boca', expresion: 'Expresión', lift: 'Lifting' }[g] })), groups[0], renderG));
+      if (groups.length > 1) panel.append(chips(groups.map((g) => ({ id: g, label: { cara: 'Cara', ojos: 'Ojos', nariz: 'Nariz', cejas: 'Cejas', boca: 'Boca', expresion: 'Expresión', lift: 'Lifting' }[g] })), groups[0], renderG));
       panel.append(sliders);
-      if (note) panel.append(h('div', { class: 'hint' }, note));
+      void note;
       renderG(groups[0]);
       ed.disp = new DispField(ed.base.width, ed.base.height, 64);
     },
@@ -64,11 +63,13 @@ const reshapeTool = {
     this.hist = [];
     panel.append(
       chips([{ id: 'push', label: 'Empujar' }, { id: 'bloat', label: 'Agrandar' }, { id: 'pinch', label: 'Reducir' }, { id: 'twirl', label: 'Girar' }, { id: 'restore', label: 'Restaurar' }], 'push', (m) => { this.mode = m; }),
-      slider({ label: 'Tamaño', min: 10, max: 250, value: 60, def: 60, onInput: (v) => { this.size = v; ed.previewBrush(); } }),
-      slider({ label: 'Fuerza', min: 5, max: 100, value: 50, def: 50, onInput: (v) => { this.str = v; ed.previewBrush(); } }),
-      h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: () => { const last = this.hist.pop(); if (last) { ed.disp.data.set(last); ed.requestRender(); } } }, '↶ Deshacer trazo'),
-        h('button', { class: 'btn sm', onclick: () => { ed.disp.clear(); ed.requestRender(); } }, 'Reiniciar')),
-      h('div', { class: 'hint' }, 'Arrastra sobre la foto. Usa dos dedos para hacer zoom.'));
+      ed.paramChips([
+        { label: 'Tamaño', min: 10, max: 250, def: 60, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } },
+        { label: 'Fuerza', min: 5, max: 100, def: 50, get: () => this.str, set: (v) => { this.str = v; ed.previewBrush(); } },
+      ]),
+      h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: () => { this.hist.push(ed.disp.data.slice()); ed.disp.clear(); ed.requestRender(); ed.updateHistBtns(); } }, 'Reiniciar'),
+        h('span', { class: 'hint', style: { margin: 0 } }, 'Arrastra sobre la foto · dos dedos = zoom')));
+    this.redoH = [];
     const self = this;
     let last = null, timer = null;
     const rad = (p) => self.size * p.uiScale;
@@ -80,7 +81,7 @@ const reshapeTool = {
       ed.requestRender();
     };
     ed.pointerTool = {
-      down(p) { self.hist.push(ed.disp.data.slice()); if (self.hist.length > 20) self.hist.shift(); last = p; stamp(p); clearInterval(timer); timer = setInterval(() => last && self.mode !== 'push' && stamp(last), 60); },
+      down(p) { self.hist.push(ed.disp.data.slice()); self.redoH = []; if (self.hist.length > 25) self.hist.shift(); ed.updateHistBtns(); last = p; stamp(p); clearInterval(timer); timer = setInterval(() => last && self.mode !== 'push' && stamp(last), 60); },
       move(p) {
         if (!last) return;
         if (self.mode === 'push') { const v = [(p.ix - last.ix) * (0.4 + self.str / 100), (p.iy - last.iy) * (0.4 + self.str / 100)]; const r = rad(p); const m = Math.hypot(...v); if (m > r * 0.4) { v[0] *= (r * 0.4) / m; v[1] *= (r * 0.4) / m; } ed.disp.apply({ type: 'T', c: [last.ix, last.iy], r, v }); }
@@ -91,6 +92,10 @@ const reshapeTool = {
     };
   },
   drawUI(ed, ctx, ui) { brushCursor(ed, ctx, ui, this.size * ui); },
+  canUndoLocal() { return this.hist?.length > 0; },
+  canRedoLocal() { return this.redoH?.length > 0; },
+  undoLocal(ed) { const last = this.hist.pop(); if (!last) return false; this.redoH.push(ed.disp.data.slice()); ed.disp.data.set(last); ed.requestRender(); return true; },
+  redoLocal(ed) { const nx = this.redoH.pop(); if (!nx) return false; this.hist.push(ed.disp.data.slice()); ed.disp.data.set(nx); ed.requestRender(); return true; },
   apply: faceWarpTool().apply,
   close() { },
 };
@@ -143,6 +148,7 @@ export const BRUSH_FX = {
 };
 
 // ======================= Herramienta genérica de pincel
+const HINTS_SHOWN = new Set();
 function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra } = {}) {
   return {
     id, label, icon: ic,
@@ -153,23 +159,28 @@ function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra } = {})
       ed.toolSrc = ed.basePrev;
       if (fxIds.length > 1) panel.append(chips(fxIds.map((k) => ({ id: k, label: BRUSH_FX[k].label })), this.fx, (k) => { this.fx = k; this.refresh(ed); }));
       const modeChips = chips([{ id: 'brush', label: '🖌 Pincel' }, { id: 'erase', label: '⌫ Borrar' }], 'brush', (m) => { this.erase = m === 'erase'; });
-      panel.append(modeChips,
-        slider({ label: 'Tamaño', min: 4, max: 200, value: this.size, def: 40, onInput: (v) => { this.size = v; ed.previewBrush(); } }),
-        slider({ label: 'Intensidad', min: 0, max: 100, value: this.amount * 100, def: 85, onInput: (v) => { this.amount = v / 100; this.composite(ed); } }),
-        slider({ label: 'Dureza', min: 0, max: 100, value: this.hard * 100, def: 40, onInput: (v) => { this.hard = v / 100; ed.previewBrush(); } }));
+      this.params = [
+        { label: 'Tamaño', min: 4, max: 200, def: 40, get: () => this.size, set: (v) => { this.size = v; ed.previewBrush(); } },
+        { label: 'Intensidad', min: 0, max: 100, def: 85, get: () => Math.round(this.amount * 100), set: (v) => { this.amount = v / 100; this.composite(ed); } },
+        { label: 'Dureza', min: 0, max: 100, def: 40, get: () => Math.round(this.hard * 100), set: (v) => { this.hard = v / 100; ed.previewBrush(); } },
+      ];
       if (extra) extra(this, ed, panel);
+      const pc = ed.paramChips(this.params);
+      modeChips.style.flex = 'none'; Object.assign(pc.style, { flex: '1', minWidth: '0' });
+      panel.append(h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center' } }, modeChips, pc));
+      this.redoS = [];
       const row = h('div', { class: 'row' });
       if (autoSkin || BRUSH_FX[this.fx]?.skin) row.append(h('button', { class: 'btn sm pri', onclick: () => this.auto(ed) }, '✨ Auto (detectar piel)'));
-      row.append(h('button', { class: 'btn sm', onclick: () => { if (BRUSH_FX[this.fx].heal || !this.strokes.length) ed.undo(); else { this.strokes.pop(); this.repaint(ed); } } }, '↶ Deshacer'),
-        h('button', { class: 'btn sm', onclick: () => { this.strokes = []; this.autoMask = null; this.repaint(ed); } }, 'Limpiar'));
-      panel.append(row, h('div', { class: 'hint' }, hint || 'Toca o pinta con el dedo sobre la zona. Dos dedos = zoom.'));
+      row.append(h('button', { class: 'btn sm', onclick: () => { this.strokes = []; this.autoMask = null; this.repaint(ed); ed.updateHistBtns(); } }, 'Limpiar'));
+      if (hint && !HINTS_SHOWN.has(id)) { HINTS_SHOWN.add(id); toast(hint, 2600); }
+      panel.append(row);
       const self = this;
       let cur = null;
       ed.pointerTool = {
         down(p) {
           cur = { erase: self.erase, size: (self.size * p.uiScale) / ed.base.width, hard: self.hard, pts: [[p.nx, p.ny]] };
           if (BRUSH_FX[self.fx].heal) { self.healCur = cur; return; }
-          self.strokeFx = self.fx; self.strokes.push(cur); self.paintDab(ed, cur, 0); self.composite(ed);
+          self.strokeFx = self.fx; self.strokes.push(cur); self.redoS = []; self.paintDab(ed, cur, 0); self.composite(ed); ed.updateHistBtns();
         },
         move(p) {
           if (!cur) return; cur.pts.push([p.nx, p.ny]);
@@ -238,6 +249,10 @@ function brushTool(id, label, ic, fxIds, { autoSkin = false, hint, extra } = {})
         finally { clearInterval(tick); this.healing = this.healing.filter((m) => m !== mark); ed.requestRender(); }
       });
     },
+    canUndoLocal() { return this.strokes?.length > 0; },
+    canRedoLocal() { return this.redoS?.length > 0; },
+    undoLocal(ed) { if (!this.strokes.length) return false; this.redoS.push(this.strokes.pop()); this.repaint(ed); return true; },
+    redoLocal(ed) { if (!this.redoS?.length) return false; this.strokes.push(this.redoS.pop()); this.repaint(ed); return true; },
     onBaseChange(ed) { this.effCache = {}; this.maskPrev = (() => { const c = canvas(ed.basePrev.width, ed.basePrev.height); c.getContext('2d').drawImage(this.maskPrev, 0, 0, c.width, c.height); return c; })(); this.refresh(ed); },
     drawUI(ed, ctx, ui) {
       const g = ed.geo, W = g.img.w, H = g.img.h;
@@ -420,8 +435,8 @@ const makeupTool = {
     const render = () => {
       box.innerHTML = '';
       const cur = this.mk[cat] || { color: MK[cat].colors[0], amt: 0 };
-      box.append(swatches(MK[cat].colors, cur.amt ? cur.color : null, (c) => { this.mk[cat] = { color: c || cur.color, amt: c ? (this.mk[cat]?.amt || 0.6) : 0 }; render(); upd(); }, { allowNone: true }),
-        slider({ label: 'Intensidad', min: 0, max: 100, value: Math.round((cur.amt || 0) * 100), def: 0, onInput: (v) => { this.mk[cat] = { color: this.mk[cat]?.color || MK[cat].colors[0], amt: v / 100 }; upd(); } }));
+      box.append(swatches(MK[cat].colors, cur.amt ? cur.color : null, (c) => { this.mk[cat] = { color: c || cur.color, amt: c ? (this.mk[cat]?.amt || 0.6) : 0 }; render(); upd(); }, { allowNone: true }));
+      ed.setActionSlider({ label: MK[cat].label, min: 0, max: 100, def: 0, get: () => Math.round((this.mk[cat]?.amt || 0) * 100), set: (v) => { this.mk[cat] = { color: this.mk[cat]?.color || MK[cat].colors[0], amt: v / 100 }; upd(); } });
     };
     panel.append(chips(Object.entries(MK).map(([id, v]) => ({ id, label: v.label })), cat, (c) => { cat = c; render(); }), box);
     render();
@@ -512,14 +527,15 @@ const bodyTool = {
     const box = h('div');
     const render = () => {
       box.innerHTML = '';
-      if (this.mode === 'legs') box.append(slider({ label: 'Alargar', min: 0, max: 40, value: Math.round(this.stretch * 100), def: 0, fmt: (v) => v + '%', onInput: (v) => { this.stretch = v / 100; this.preview(ed); } }),
-        h('div', { class: 'hint' }, 'Mueve las dos líneas para marcar la zona (piernas, torso…). Sólo se re-escala esa franja; el resto queda intacto.'));
-      else box.append(slider({ label: 'Adelgazar', min: -100, max: 100, value: Math.round(this.slim * 100), def: 0, onInput: (v) => { this.slim = v / 100; this.preview(ed); } }),
-        slider({ label: 'Tamaño zona', min: 5, max: 50, value: Math.round(this.slimR * 100), def: 18, onInput: (v) => { this.slimR = v / 100; this.preview(ed); } }),
-        h('div', { class: 'hint' }, 'Toca el centro de la zona (cintura, brazo, pierna) y ajusta.'));
+      if (this.mode === 'legs') {
+        box.append(h('div', { class: 'hint' }, 'Mueve las dos líneas para marcar la zona. Sólo se re-escala esa franja.'));
+        ed.setActionSlider({ label: 'Alargar', min: 0, max: 40, def: 0, fmt: (v) => v + '%', get: () => Math.round(this.stretch * 100), set: (v) => { this.stretch = v / 100; this.preview(ed); } });
+      } else box.append(ed.paramChips([
+        { label: 'Adelgazar', min: -100, max: 100, def: 0, get: () => Math.round(this.slim * 100), set: (v) => { this.slim = v / 100; this.preview(ed); } },
+        { label: 'Tamaño zona', min: 5, max: 50, def: 18, get: () => Math.round(this.slimR * 100), set: (v) => { this.slimR = v / 100; this.preview(ed); } },
+      ]), h('div', { class: 'hint' }, 'Toca el centro de la zona (cintura, brazo, pierna).'));
     };
-    panel.append(chips([{ id: 'legs', label: 'Alargar' }, { id: 'slim', label: 'Adelgazar zona' }], 'legs', (m) => { this.mode = m; render(); this.preview(ed); }), box,
-      h('div', { class: 'hint' }, 'Para deformaciones libres usa Reshape.'));
+    panel.append(chips([{ id: 'legs', label: 'Alargar' }, { id: 'slim', label: 'Adelgazar zona' }], 'legs', (m) => { this.mode = m; render(); this.preview(ed); }), box);
     render();
     const self = this; let drag = null;
     ed.pointerTool = {
@@ -594,8 +610,10 @@ export const beautyTools = [
   brushTool('wrinkles', 'Arrugas', 'wrinkle', ['wrinkles', 'circles'], { hint: 'Pinta sobre arrugas u ojeras.' }),
   brushTool('skintone', 'Tono de piel', 'skin', ['tone'], {
     autoSkin: true, hint: 'Se detecta la piel automáticamente; ajusta con pincel/borrador.',
-    extra: (t, ed, panel) => panel.append(swatches(['#f6d7c3', '#e8b796', '#d39c7a', '#b97a56', '#8d5a3b', '#5c3a26', '#f2c6b4', '#e0ac69'], t.opts.color, (c) => { t.opts.color = c || '#e8b796'; t.refresh(ed); }),
-      slider({ label: 'Luminosidad', value: 0, onInput: (v) => { t.opts.bright = v / 100; clearTimeout(t._tt); t._tt = setTimeout(() => t.refresh(ed), 120); } })),
+    extra: (t, ed, panel) => {
+      panel.append(swatches(['#f6d7c3', '#e8b796', '#d39c7a', '#b97a56', '#8d5a3b', '#5c3a26', '#f2c6b4', '#e0ac69'], t.opts.color, (c) => { t.opts.color = c || '#e8b796'; t.refresh(ed); }));
+      t.params.splice(1, 0, { label: 'Luminosidad', min: -100, max: 100, def: 0, get: () => Math.round(t.opts.bright * 100), set: (v) => { t.opts.bright = v / 100; clearTimeout(t._tt); t._tt = setTimeout(() => t.refresh(ed), 120); } });
+    },
   }),
   brushTool('enhanceface', 'Mejorar cara', 'face', ['smooth', 'glow', 'matte', 'detail'], { autoSkin: true, hint: 'Suavizado automático de la piel detectada con IA. Puedes cambiar el efecto o retocar con el pincel.' }),
   brushTool('deshine', 'Quitar brillo', 'skin', ['matte'], { autoSkin: true, hint: 'Reduce los brillos de la piel. Pinta sobre frente, nariz o mejillas.' }),
