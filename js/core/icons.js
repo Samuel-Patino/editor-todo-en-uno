@@ -46,6 +46,7 @@ const P = {
   play: '<path d="M6 4l14 8-14 8z" fill="currentColor"/>',
   pause: '<path d="M7 4h3v16H7zM14 4h3v16h-3z" fill="currentColor"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/><path d="M12 1v3M12 20v3M1 12h3M20 12h3"/>',
   pip: '<rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="11" width="7" height="6" rx="1"/>',
   aspect: '<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10v4h3M18 14v-4h-3"/>',
   bg: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 15l6-6 12 12M14 8h.01"/>',

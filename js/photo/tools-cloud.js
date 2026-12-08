@@ -231,3 +231,63 @@ export async function aiExpand(ed, d) {
   o.drawImage(orig, d.l, d.t);
   return out;
 }
+
+/**
+ * Remover con Nano Banana. buildMask(w, h, rx, ry, k) devuelve la máscara (blanco = borrar) del rectángulo
+ * (rx, ry) de la foto a escala k. Sólo se reemplazan los píxeles dentro de la máscara (con borde suave):
+ * el resto de la foto queda intacto, a su resolución original.
+ */
+export async function aiRemove(ed, buildMask, onStep) {
+  const G = await gem();
+  if (!G.hasKey()) { const ok = await G.keyDialog(); if (!ok) return false; }
+  const base = ed.base, W = base.width, H = base.height;
+  // 1) caja de la máscara (a baja resolución)
+  const k0 = Math.min(1, 512 / Math.max(W, H)), sw = Math.max(1, Math.round(W * k0)), sh = Math.max(1, Math.round(H * k0));
+  const sm = buildMask(sw, sh, 0, 0, k0), d = sm.getContext('2d').getImageData(0, 0, sw, sh).data;
+  let x0 = sw, y0 = sh, x1 = -1, y1 = -1;
+  for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) if (d[(y * sw + x) * 4 + 3] > 20) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  if (x1 < 0) throw new Error('Marca primero lo que quieres borrar');
+  let bx = x0 / k0, by = y0 / k0, bw = (x1 - x0 + 1) / k0, bh = (y1 - y0 + 1) / k0;
+  // 2) zona con contexto alrededor y con una proporción que Gemini admita
+  const ctxPad = Math.max(bw, bh) * 0.9 + Math.max(W, H) * 0.03;
+  let rw = Math.min(W, Math.max(bw + ctxPad * 2, Math.min(W, H) * 0.35)), rh = Math.min(H, Math.max(bh + ctxPad * 2, Math.min(W, H) * 0.35));
+  const ratio = G.nearestRatio(rw, rh), [ax, ay] = ratio.split(':').map(Number), A = ax / ay;
+  if (rw / rh > A) rh = Math.min(H, rw / A); else rw = Math.min(W, rh * A);
+  let rx = Math.round(bx + bw / 2 - rw / 2), ry = Math.round(by + bh / 2 - rh / 2);
+  rw = Math.round(rw); rh = Math.round(rh);
+  rx = Math.max(0, Math.min(W - rw, rx)); ry = Math.max(0, Math.min(H - rh, ry));
+  // si la foto no da para esa proporción, se rellena con gris (y luego se descarta)
+  let PW = rw, PH = rh; if (rw / rh > A) PH = rw / A; else PW = rh * A;
+  const s = Math.min(1, 2048 / Math.max(PW, PH));
+  const cw = Math.round(PW * s), ch = Math.round(PH * s), ox = (PW - rw) / 2 * s, oy = (PH - rh) / 2 * s;
+  const img1 = canvas(cw, ch), i1 = img1.getContext('2d');
+  i1.fillStyle = '#808080'; i1.fillRect(0, 0, cw, ch); i1.imageSmoothingQuality = 'high';
+  i1.drawImage(base, rx, ry, rw, rh, ox, oy, rw * s, rh * s);
+  const mk = buildMask(Math.round(rw * s), Math.round(rh * s), rx, ry, s);
+  const tint = canvas(mk.width, mk.height), tx = tint.getContext('2d');
+  tx.drawImage(mk, 0, 0); tx.globalCompositeOperation = 'source-in'; tx.fillStyle = '#ff00ff'; tx.fillRect(0, 0, tint.width, tint.height);
+  const img2 = canvas(cw, ch), i2 = img2.getContext('2d');
+  i2.drawImage(img1, 0, 0); i2.globalAlpha = 0.65; i2.drawImage(tint, ox, oy); i2.globalAlpha = 1;
+  onStep && onStep('Borrando con Nano Banana… (10–40 s)');
+  const quality = localStorage.getItem('eto.aiQuality') === 'fast' ? 'fast' : 'high';
+  const r = await G.generateImage({
+    prompt: 'Image 1 is a photo. Image 2 is the same photo with a translucent magenta overlay marking an area. Remove everything inside the marked area from image 1 (the object or person and its shadow or reflection) and fill it with what would naturally be behind it, matching the surrounding texture, lighting, perspective, colors, sharpness and grain. Return only the edited image 1 with exactly the same framing and composition. Do not add magenta, do not add anything new, and keep everything outside the marked area unchanged.',
+    images: [img1, img2], quality, aspect: ratio,
+  });
+  // 3) volver a la zona original (sin el relleno gris) y pegar sólo dentro de la máscara, con borde suave
+  const sx = r.img.width / cw, sy = r.img.height / ch;
+  const patch = canvas(rw, rh), px = patch.getContext('2d');
+  px.imageSmoothingQuality = 'high';
+  px.drawImage(r.img, ox * sx, oy * sy, rw * s * sx, rh * s * sy, 0, 0, rw, rh);
+  r.img.close && r.img.close();
+  const full = buildMask(rw, rh, rx, ry, 1);
+  const soft = canvas(rw, rh), so = soft.getContext('2d');
+  const q = Math.max(1, Math.round(Math.max(rw, rh) / 48)), tiny = canvas(Math.max(1, Math.round(rw / q)), Math.max(1, Math.round(rh / q)));
+  const ti = tiny.getContext('2d'); ti.imageSmoothingQuality = 'high'; ti.drawImage(full, 0, 0, tiny.width, tiny.height);
+  so.drawImage(full, 0, 0);
+  so.globalCompositeOperation = 'lighten'; so.imageSmoothingQuality = 'high';
+  for (let i = 0; i < 2; i++) so.drawImage(tiny, 0, 0, rw, rh); // ensancha y difumina el borde
+  px.globalCompositeOperation = 'destination-in'; px.drawImage(soft, 0, 0);
+  ed.toolPatch({ x: rx, y: ry, w: rw, h: rh }, (c) => c.drawImage(patch, rx, ry));
+  return true;
+}

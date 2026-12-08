@@ -11,6 +11,7 @@ import { beautyTools } from './tools-beauty.js';
 import { objectTools } from './tools-objects.js';
 import { overlayTool } from './tools-overlay.js';
 import { cloudTools } from './tools-cloud.js';
+import { selectiveTool } from './tools-selective.js';
 
 const PREV_MAX = 2048;
 
@@ -41,7 +42,7 @@ export class PhotoEditor {
     this.tool = null; this.toolSrc = null; this.disp = null; this.pointerTool = null;
     this.view = { z: 1, tx: 0, ty: 0 };
     this.pointers = new Map();
-    this.tools = [...basicTools, ...beautyTools, ...objectTools, overlayTool, ...cloudTools];
+    this.tools = [...basicTools, ...beautyTools, ...objectTools, overlayTool, selectiveTool, ...cloudTools];
     this.autoFn = (c) => autoAdjust(analyze(c));
     this.buildUI();
     this.ov = new OverlayController({
@@ -65,8 +66,13 @@ export class PhotoEditor {
     this.btnUndo = h('button', { class: 'tb-btn', onclick: () => this.undo(), disabled: true }, icon('undo'));
     this.btnRedo = h('button', { class: 'tb-btn', onclick: () => this.redo(), disabled: true }, icon('redo'));
     const cmp = h('button', { class: 'tb-btn', title: 'Mantén para ver el original' }, icon('compare'));
-    const startCmp = (e) => { e.preventDefault(); this.comparing = true; this.requestRender(); };
-    const endCmp = () => { if (this.comparing) { this.comparing = false; this.requestRender(); } };
+    // el original se muestra con su tamaño/proporción reales aunque la foto se haya recortado
+    const startCmp = (e) => {
+      e.preventDefault(); this.comparing = true;
+      const o = this.origPrev, b = this.basePrev;
+      if (o && b && Math.abs(o.width / o.height - b.width / b.height) > 0.004) { this.cmpDims = [o.width, o.height]; this.layout(); } else this.requestRender();
+    };
+    const endCmp = () => { if (this.comparing) { this.comparing = false; if (this.cmpDims) { this.cmpDims = null; this.layout(); } else this.requestRender(); } };
     cmp.addEventListener('pointerdown', startCmp); cmp.addEventListener('pointerup', endCmp); cmp.addEventListener('pointerleave', endCmp);
     const exp = h('button', { class: 'btn-export', onclick: () => this.exportDialog() }, 'Exportar');
     const center = h('button', { class: 'tb-btn', title: 'Centrar / recuperar imagen', onclick: () => this.recover(true) }, icon('center'));
@@ -111,7 +117,7 @@ export class PhotoEditor {
   mainTabs() {
     return [
       { id: 'auto', label: 'Retoque IA' }, { id: 'templates', label: 'Plantillas' }, { id: 'g:beauty', label: 'Retoques' },
-      { id: 'filters', label: 'Filtros' }, { id: 'g:adjust', label: 'Ajustes' }, { id: 'g:remove', label: 'Remover' },
+      { id: 'filters', label: 'Filtros' }, { id: 'g:adjust', label: 'Ajustar' }, { id: 'g:remove', label: 'Remover' },
       { id: 'effects', label: 'Efectos' }, { id: 'overlay', label: 'Superposición' }, { id: 'g:create', label: 'Texto y más' }, { id: 'g:ai', label: 'IA' },
       { id: 'g:layout', label: 'Marcos y lienzo' },
     ];
@@ -126,8 +132,9 @@ export class PhotoEditor {
         { id: 'brush', label: 'Pincel', icon: 'brush' },
       ],
       adjust: [
+        { id: 'crop', label: 'Recortar', icon: 'crop' }, { id: 'selective', label: 'Selectivo', icon: 'target' },
         { id: 'smartfix', label: 'Auto', icon: 'magic' }, ...ADJ_ITEMS.map(([k, label, ic]) => ({ id: 'adj:' + k, label, icon: ic })),
-        { id: 'hsl', label: 'HSL', icon: 'palette' }, { id: 'curves', label: 'Curvas', icon: 'reshape' }, { id: 'crop', label: 'Recortar', icon: 'crop' },
+        { id: 'hsl', label: 'HSL', icon: 'palette' }, { id: 'curves', label: 'Curvas', icon: 'reshape' },
         { id: 'enhance', label: 'Mejorar calidad', icon: 'enhance' }, { id: 'enhanceface', label: 'Mejorar cara', icon: 'face' }, { id: 'flash', label: 'Flash', icon: 'flash' },
         { id: 'deshine', label: 'Quitar brillo', icon: 'skin' }, { id: 'select', label: 'Seleccionar', icon: 'select', soon: true },
       ],
@@ -454,8 +461,8 @@ export class PhotoEditor {
     if (!this.base) return;
     const ww = this.wrap.clientWidth, wh = this.wrap.clientHeight;
     if (!ww || !wh) return;
-    const dims = this.toolDims || [this.base.width, this.base.height];
-    this.geo = this.computeGeo(dims[0], dims[1], !!this.plainStage);
+    const dims = this.cmpDims || this.toolDims || [this.base.width, this.base.height];
+    this.geo = this.computeGeo(dims[0], dims[1], !!this.plainStage || !!this.cmpDims);
     const g = this.geo;
     const k = Math.min((ww - 16) / g.SW, (wh - 16) / g.SH);
     this.k = k;
