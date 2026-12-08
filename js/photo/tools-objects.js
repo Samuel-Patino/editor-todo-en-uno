@@ -167,7 +167,6 @@ function removeTool(id, label, magic) {
       this.size = 36; this.strokes = []; this.masks = []; this.auto = true;
       this.prevMask = canvas(ed.basePrev.width, ed.basePrev.height);
       import('../core/lama.js').then((m) => m.preloadLama()); // la IA de borrado se prepara mientras eliges
-      // motor de relleno: rápido (en el teléfono) o Nano Banana (Gemini, con tu clave)
       if (magic) {
         const row = ed.iconRow([{ id: 'tap', label: 'Tocar', icon: 'tap' }, { id: 'brush', label: 'Pincel', icon: 'brush' }, { id: 'erase', label: 'Quitar', icon: 'eraser' }], 'tap', (m) => { this.mode = m; });
         panel.append(row, h('div', { class: 'hint' }, 'Toca el objeto o persona y se borra solo. Con el pincel, pinta y suelta.'));
@@ -350,14 +349,6 @@ const expandTool = {
   async apply(ed) {
     const W = ed.base.width, H = ed.base.height, d = this.dims(W, H);
     if (d.W === W && d.H === H) return;
-    if (this.fill === 'ai') {
-      const bb = busy('Ampliando la escena con Nano Banana… (10–40 s)');
-      try {
-        const { aiExpand } = await import('./tools-cloud.js');
-        const out = await aiExpand(ed, d);
-        if (out) { ed.setBase(out, { noHistory: true }); return; }
-      } catch (e) { console.error(e); bb.close(); (await import('../core/gemini.js')).showAiError(e); return; } finally { bb.close(); }
-    }
     const b = busy('Generando bordes…');
     try {
       // trabajo a resolución reducida para el relleno; los píxeles originales se copian intactos

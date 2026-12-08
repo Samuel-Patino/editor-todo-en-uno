@@ -1,13 +1,10 @@
-// Herramientas de IA generativa en la nube (Gemini · Nano Banana) con la clave del propio usuario:
+// Herramientas de IA generativa gratuitas (Qwen-Image-Edit en Hugging Face):
 // Look IA, Editor IA con referencia, Arte IA y Avatares. Nada sale del dispositivo hasta pulsar "Generar".
-import { h, chips, toast, busy, canvas, pickFiles, loadImageFile, promptText, soonBox } from '../core/ui.js';
-
-/** Desactivado: Gemini exige facturación de pago para generar imágenes. Se reactivará con otro modelo. */
-export const CLOUD_ENABLED = false;
+import { h, chips, toast, busy, canvas, pickFiles, loadImageFile, promptText } from '../core/ui.js';
 import { icon } from '../core/icons.js';
 import { newImage } from '../core/overlay.js';
 
-const gem = () => import('../core/gemini.js');
+const gem = () => import('../core/hf.js');
 const KEEP = 'Change only what is requested. Keep the same person: identical face, identity, skin tone, age and expression, the same pose, framing, background and lighting. Photorealistic, natural, high detail, same camera quality. No text, no watermark.';
 
 /** dibuja img cubriendo W×H (recorte centrado, sin deformar) */
@@ -24,15 +21,55 @@ function thumb(src, on, onclick, label) {
   return h('button', { class: 'ai-tb', onclick }, c, label ? h('span', {}, label) : null);
 }
 
-function cloudTool({ id, label, icon: ic, presets = [], build, refs = false, hint }) {
+/**
+ * Zonas donde el resultado de la IA difiere de la foto (máscara pequeña con borde suave, se escala al usarla).
+ * Si cambió casi toda la imagen devuelve null (se usa el resultado entero).
+ */
+function changeMask(base, res) {
+  const k = 200 / Math.max(base.width, base.height);
+  const w = Math.max(8, Math.round(base.width * k)), hh = Math.max(8, Math.round(base.height * k));
+  const a = canvas(w, hh), ax = a.getContext('2d', { willReadFrequently: true });
+  ax.imageSmoothingQuality = 'high'; ax.drawImage(base, 0, 0, w, hh);
+  const b = canvas(w, hh), bx = b.getContext('2d', { willReadFrequently: true });
+  drawCover(bx, res, w, hh);
+  const A = ax.getImageData(0, 0, w, hh).data, B = bx.getImageData(0, 0, w, hh).data;
+  // diferencia de color, suavizada 3×3 para ignorar ruido y pequeños desplazamientos
+  const d = new Float32Array(w * hh);
+  for (let i = 0; i < d.length; i++) d[i] = Math.max(Math.abs(A[i * 4] - B[i * 4]), Math.abs(A[i * 4 + 1] - B[i * 4 + 1]), Math.abs(A[i * 4 + 2] - B[i * 4 + 2]));
+  const m = new Uint8Array(w * hh); let n = 0;
+  for (let y = 1; y < hh - 1; y++) for (let x = 1; x < w - 1; x++) {
+    let t = 0; for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) t += d[(y + j) * w + x + i];
+    if (t / 9 > 34) { m[y * w + x] = 1; n++; }
+  }
+  if (n / (w * hh) > 0.45) return null;
+  if (n === 0) return null;
+  // ensancha 3 px (a esta escala) para cubrir bordes y sombras
+  let cur = m;
+  for (let it = 0; it < 3; it++) {
+    const nx = new Uint8Array(w * hh);
+    for (let y = 0; y < hh; y++) for (let x = 0; x < w; x++) {
+      if (cur[y * w + x] || (x > 0 && cur[y * w + x - 1]) || (x < w - 1 && cur[y * w + x + 1]) || (y > 0 && cur[(y - 1) * w + x]) || (y < hh - 1 && cur[(y + 1) * w + x])) nx[y * w + x] = 1;
+    }
+    cur = nx;
+  }
+  const mc = canvas(w, hh), mx = mc.getContext('2d'), id = mx.createImageData(w, hh);
+  for (let i = 0; i < cur.length; i++) { id.data[i * 4 + 3] = cur[i] ? 255 : 0; }
+  mx.putImageData(id, 0, 0);
+  // borde suave: baja a 1/3 y vuelve a subir
+  const sm = canvas(Math.max(2, Math.round(w / 3)), Math.max(2, Math.round(hh / 3))), sx = sm.getContext('2d');
+  sx.imageSmoothingQuality = 'high'; sx.drawImage(mc, 0, 0, sm.width, sm.height);
+  const out = canvas(w, hh), ox = out.getContext('2d');
+  ox.imageSmoothingQuality = 'high'; ox.drawImage(mc, 0, 0); ox.drawImage(sm, 0, 0, w, hh);
+  return out;
+}
+
+function cloudTool({ id, label, icon: ic, presets = [], build, refs = false, hint, local = false }) {
   return {
     id, label, icon: ic, history: false,
     async open(ed, panel) {
-      if (!CLOUD_ENABLED) { panel.append(soonBox(`${label}: próximamente, con un modelo de IA gratuito.`)); return; }
       this.ed = ed; this.panel = panel;
       this.results = []; this.sel = -1; this.mix = 100; this.as = 'photo';
       this.preset = presets[0]?.id || 'idea'; this.idea = ''; this.refs = [];
-      this.quality = localStorage.getItem('eto.aiQuality') || 'high';
       this.G = await gem();
       this.render();
     },
@@ -40,12 +77,6 @@ function cloudTool({ id, label, icon: ic, presets = [], build, refs = false, hin
     render() {
       const ed = this.ed, P = this.panel, G = this.G;
       P.innerHTML = ''; ed.setActionSlider(null);
-      if (!G.hasKey()) {
-        P.append(
-          h('div', { class: 'hint' }, `${label} usa Nano Banana (Gemini de Google) con tu propia clave de API. La foto sólo se envía a Google cuando pulses "Generar" y cada imagen se descuenta de tus créditos de Google Cloud.`),
-          h('button', { class: 'btn pri', style: { width: '100%', margin: '6px 0' }, onclick: async () => { await G.keyDialog(); this.render(); } }, icon('ai'), ' Conectar Gemini'));
-        return;
-      }
       const items = [{ id: 'idea', label: this.idea ? '✏️ ' + (this.idea.length > 22 ? this.idea.slice(0, 22) + '…' : this.idea) : '✏️ Tu idea' }, ...presets];
       P.append(chips(items, this.preset, async (p) => {
         if (p === 'idea') { const t = await promptText('Describe el cambio', this.idea, { placeholder: 'Ej.: ponle gafas de sol y cambia el fondo por una playa al atardecer' }); if (t == null) { this.render(); return; } this.idea = t.trim(); }
@@ -60,12 +91,9 @@ function cloudTool({ id, label, icon: ic, presets = [], build, refs = false, hin
         } }, h('div', { class: 'ai-thumb add' }, '+'), h('span', {}, 'Referencia')));
         P.append(row);
       }
-      const q = G.QUALITIES;
-      P.append(h('div', { class: 'ai-row' },
-        chips(Object.entries(q).map(([k, v]) => ({ id: k, label: v.label })), this.quality, (k) => { this.quality = k; localStorage.setItem('eto.aiQuality', k); this.render(); }),
-        h('button', { class: 'chip', onclick: async () => { await G.keyDialog(); this.render(); } }, '⚙ Clave')));
-      P.append(h('button', { class: 'btn pri', style: { width: '100%', margin: '6px 0 4px' }, onclick: () => this.gen() },
-        icon('ai'), ` ${this.results.length ? 'Generar otra' : 'Generar'} · ${q[this.quality].cost}`));
+      P.append(h('div', { class: 'ai-row', style: { margin: '6px 0 4px' } },
+        h('button', { class: 'btn pri', style: { flex: '1' }, onclick: () => this.gen() }, icon('ai'), ` ${this.results.length ? 'Generar otra' : 'Generar'} · gratis`),
+        h('button', { class: 'chip', onclick: async () => { await G.keyDialog(); this.render(); } }, G.getToken() ? '⚙ Cuenta HF ✓' : '⚙ Cuenta HF')));
       if (this.results.length) {
         const row = h('div', { class: 'ai-thumbs' });
         row.append(thumb(ed.basePrev, this.sel < 0, () => this.pick(-1), 'Original'));
@@ -75,7 +103,7 @@ function cloudTool({ id, label, icon: ic, presets = [], build, refs = false, hin
           P.append(chips([{ id: 'photo', label: 'Aplicar a la foto' }, { id: 'layer', label: 'Como capa borrable' }], this.as, (a) => { this.as = a; }));
           ed.setActionSlider({ label: 'Intensidad', min: 0, max: 100, def: 100, get: () => this.mix, set: (v) => { this.mix = v; this.preview(); } });
         }
-      } else if (hint) P.append(h('div', { class: 'hint' }, hint));
+      } else P.append(h('div', { class: 'hint' }, (hint ? hint + ' ' : '') + 'Usa Qwen-Image-Edit (gratis, en Hugging Face): la foto se envía sólo al pulsar Generar.'));
     },
     prompt() {
       const p = presets.find((x) => x.id === this.preset);
@@ -87,18 +115,29 @@ function cloudTool({ id, label, icon: ic, presets = [], build, refs = false, hin
       const ed = this.ed, G = this.G;
       const prompt = this.prompt();
       if (!prompt) { toast('Escribe primero qué quieres cambiar (✏️ Tu idea)'); return; }
-      const b = busy('Generando con Nano Banana… (puede tardar 10–40 s)');
+      const b = busy('Generando con Qwen… (20–60 s)');
       try {
-        const r = await G.generateImage({ prompt, images: [ed.base, ...this.refs], quality: this.quality, aspect: G.nearestRatio(ed.base.width, ed.base.height) });
+        const r = await G.generateImage({ prompt, images: [ed.base, ...this.refs], onStatus: (m) => b.set && b.set(null, m) });
+        if (local) r.mask = changeMask(ed.basePrev, r.img);
         this.results.push(r); this.sel = this.results.length - 1; this.mix = 100;
         this.render(); this.preview();
-      } catch (e) { console.error(e); this.G.showAiError(e); } finally { b.close(); }
+      } catch (e) { console.error(e); b.close(); await this.G.showAiError(e); if (this.panel) this.render(); } finally { b.close(); }
     },
     pick(i) { this.sel = i; this.render(); this.preview(); },
     compose(W, H, base) {
+      const r = this.results[this.sel];
       const out = canvas(W, H), x = out.getContext('2d');
       x.drawImage(base, 0, 0, W, H);
-      x.globalAlpha = this.mix / 100; drawCover(x, this.results[this.sel].img, W, H); x.globalAlpha = 1;
+      let layer = r.img;
+      if (r.mask) {
+        // sólo las zonas que cambió la IA: el resto conserva los píxeles originales
+        layer = canvas(W, H); const lx = layer.getContext('2d');
+        drawCover(lx, r.img, W, H);
+        lx.globalCompositeOperation = 'destination-in'; lx.imageSmoothingQuality = 'high'; lx.drawImage(r.mask, 0, 0, W, H);
+        x.globalAlpha = this.mix / 100; x.drawImage(layer, 0, 0); x.globalAlpha = 1;
+        return out;
+      }
+      x.globalAlpha = this.mix / 100; drawCover(x, layer, W, H); x.globalAlpha = 1;
       return out;
     },
     preview() {
@@ -131,7 +170,7 @@ const P = (id, label, prompt) => ({ id, label, prompt });
 
 export const cloudTools = [
   cloudTool({
-    id: 'look', label: 'Look IA', icon: 'look',
+    id: 'look', label: 'Look IA', icon: 'look', local: true,
     presets: [
       P('short', 'Pelo corto', 'Change the hairstyle to a modern, flattering short haircut'),
       P('waves', 'Ondas', 'Change the hair to soft, voluminous beach waves'),
@@ -156,7 +195,7 @@ export const cloudTools = [
     hint: 'Elige un look o escribe el tuyo. Después podrás comparar opciones y ajustar la intensidad.',
   }),
   cloudTool({
-    id: 'aiedit', label: 'Editor IA con referencia', icon: 'ai', refs: true,
+    id: 'aiedit', label: 'Editor IA con referencia', icon: 'ai', refs: true, local: true,
     presets: [
       P('people', 'Quitar personas del fondo', 'Remove the people in the background, keep the main subject'),
       P('beach', 'Fondo de playa', 'Replace the background with a sunny tropical beach, matching the lighting on the subject'),
@@ -205,177 +244,3 @@ export const cloudTools = [
     hint: 'Crea un avatar con tu cara. Funciona mejor con un retrato donde se vea bien el rostro.',
   }),
 ];
-
-/** Expandir con IA: rellena los bordes nuevos con Nano Banana y pega encima los píxeles originales intactos */
-export async function aiExpand(ed, d) {
-  const G = await gem();
-  if (!G.hasKey()) { const ok = await G.keyDialog(); if (!ok) return null; }
-  const W = ed.base.width, H = ed.base.height;
-  const k = Math.min(1, 2048 / Math.max(d.W, d.H));
-  const pad = canvas(Math.round(d.W * k), Math.round(d.H * k)), px = pad.getContext('2d');
-  px.fillStyle = '#808080'; px.fillRect(0, 0, pad.width, pad.height);
-  px.imageSmoothingQuality = 'high'; px.drawImage(ed.base, d.l * k, d.t * k, W * k, H * k);
-  const quality = localStorage.getItem('eto.aiQuality') || 'high';
-  const r = await G.generateImage({
-    prompt: 'Outpaint this image: the flat gray areas around the edges are empty canvas. Fill them seamlessly by naturally extending the existing scene (same perspective, lighting, colors and grain). Do not change, move or crop the original photo in the center. No text, no borders, no watermark.',
-    images: [pad], quality, aspect: G.nearestRatio(d.W, d.H),
-  });
-  const out = canvas(d.W, d.H), o = out.getContext('2d');
-  drawCover(o, r.img, d.W, d.H); r.img.close && r.img.close();
-  // original intacto encima, con un borde difuminado sólo en los lados que se ampliaron
-  const f = Math.max(4, Math.round(Math.min(W, H) * 0.02));
-  const orig = canvas(W, H), ox = orig.getContext('2d');
-  ox.drawImage(ed.base, 0, 0);
-  ox.globalCompositeOperation = 'destination-out';
-  const edge = (x0, y0, x1, y1, rx, ry, rw, rh) => { const g = ox.createLinearGradient(x0, y0, x1, y1); g.addColorStop(0, 'rgba(0,0,0,1)'); g.addColorStop(1, 'rgba(0,0,0,0)'); ox.fillStyle = g; ox.fillRect(rx, ry, rw, rh); };
-  if (d.l) edge(0, 0, f, 0, 0, 0, f, H);
-  if (d.r) edge(W, 0, W - f, 0, W - f, 0, f, H);
-  if (d.t) edge(0, 0, 0, f, 0, 0, W, f);
-  if (d.b) edge(0, H, 0, H - f, 0, H - f, W, f);
-  o.drawImage(orig, d.l, d.t);
-  return out;
-}
-
-/** luminancia de una imagen reescalada a w×h */
-function lumaOf(img, w, h) {
-  const c = canvas(w, h), x = c.getContext('2d', { willReadFrequently: true });
-  x.imageSmoothingQuality = 'high'; x.drawImage(img, 0, 0, w, h);
-  const d = x.getImageData(0, 0, w, h).data, L = new Float32Array(w * h);
-  for (let i = 0; i < L.length; i++) L[i] = d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114;
-  return L;
-}
-
-/**
- * Gemini a veces devuelve la imagen con otro encuadre (zoom, desplazamiento u otra proporción).
- * Busca el rectángulo (en coordenadas de la imagen enviada cw×ch) donde encaja el resultado,
- * comparando sólo fuera de la zona borrada. Devuelve { x, y, w, h, err }.
- */
-function registerResult(sent, res, maskSmall, cw, ch) {
-  const k = 150 / Math.max(cw, ch), aw = Math.max(8, Math.round(cw * k)), ah = Math.max(8, Math.round(ch * k));
-  const A = lumaOf(sent, aw, ah);
-  const md = (() => { const c = canvas(aw, ah), x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(maskSmall, 0, 0, aw, ah); return x.getImageData(0, 0, aw, ah).data; })();
-  const idx = []; for (let j = 0; j < ah; j++) for (let i = 0; i < aw; i++) if (md[(j * aw + i) * 4 + 3] < 8) idx.push(j * aw + i);
-  if (idx.length < 50) return { x: 0, y: 0, w: cw, h: ch, err: 0 };
-  const ra = res.width / res.height, rk = 300 / Math.max(res.width, res.height);
-  const RW = Math.max(8, Math.round(res.width * rk)), RH = Math.max(8, Math.round(res.height * rk));
-  const R = lumaOf(res, RW, RH);
-  const score = (x0, y0, w, h) => {
-    let e = 0, n = 0;
-    for (let t = 0; t < idx.length; t += 2) {
-      const p = idx[t], i = p % aw, j = (p / aw) | 0;
-      const u = ((i + 0.5 - x0) / w) * RW, v = ((j + 0.5 - y0) / h) * RH;
-      if (u < 0 || v < 0 || u >= RW - 1 || v >= RH - 1) continue;
-      const u0 = u | 0, v0 = v | 0, fu = u - u0, fv = v - v0, q = v0 * RW + u0;
-      const r = (R[q] * (1 - fu) + R[q + 1] * fu) * (1 - fv) + (R[q + RW] * (1 - fu) + R[q + RW + 1] * fu) * fv;
-      e += Math.abs(A[p] - r); n++;
-    }
-    return n < idx.length * 0.4 ? 1e9 : e / n + (1 - n / (idx.length / 2)) * 40;
-  };
-  let best = { x: 0, y: 0, w: aw, h: ah, err: 1e9 };
-  const bases = [[0, 0, aw, ah]];
-  const cwv = Math.max(aw, ah * ra); bases.push([(aw - cwv) / 2, (ah - cwv / ra) / 2, cwv, cwv / ra]);
-  const ctv = Math.min(aw, ah * ra); bases.push([(aw - ctv) / 2, (ah - ctv / ra) / 2, ctv, ctv / ra]);
-  for (const [bx, by, bw, bh] of bases) {
-    for (let f = 0.9; f <= 1.101; f += 0.02) for (let dx = -0.06; dx <= 0.061; dx += 0.015) for (let dy = -0.06; dy <= 0.061; dy += 0.015) {
-      const w = bw * f, h = bh * f, x = bx + (bw - w) / 2 + dx * aw, y = by + (bh - h) / 2 + dy * ah;
-      const e = score(x, y, w, h); if (e < best.err) best = { x, y, w, h, err: e };
-    }
-  }
-  // refinamiento fino alrededor del mejor
-  for (let it = 0; it < 2; it++) {
-    const b0 = { ...best }, st = it ? 0.002 : 0.005;
-    for (let f = -2; f <= 2; f++) for (let dx = -3; dx <= 3; dx++) for (let dy = -3; dy <= 3; dy++) {
-      const s2 = 1 + f * st * 2, w = b0.w * s2, h = b0.h * s2, x = b0.x + (b0.w - w) / 2 + dx * st * aw, y = b0.y + (b0.h - h) / 2 + dy * st * ah;
-      const e = score(x, y, w, h); if (e < best.err) best = { x, y, w, h, err: e };
-    }
-  }
-  return { x: best.x / k, y: best.y / k, w: best.w / k, h: best.h / k, err: best.err };
-}
-
-/**
- * Remover con Nano Banana. buildMask(w, h, rx, ry, k) devuelve la máscara (blanco = borrar) del rectángulo
- * (rx, ry) de la foto a escala k. Sólo se reemplazan los píxeles dentro de la máscara (con borde suave),
- * después de alinear el resultado con la foto: el resto queda intacto, a su resolución original.
- */
-export async function aiRemove(ed, buildMask, onStep) {
-  const G = await gem();
-  if (!G.hasKey()) { const ok = await G.keyDialog(); if (!ok) return false; }
-  const base = ed.base, W = base.width, H = base.height;
-  // 1) caja de la máscara (a baja resolución)
-  const k0 = Math.min(1, 512 / Math.max(W, H)), sw = Math.max(1, Math.round(W * k0)), sh = Math.max(1, Math.round(H * k0));
-  const sm = buildMask(sw, sh, 0, 0, k0), d = sm.getContext('2d').getImageData(0, 0, sw, sh).data;
-  let x0 = sw, y0 = sh, x1 = -1, y1 = -1;
-  for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) if (d[(y * sw + x) * 4 + 3] > 20) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
-  if (x1 < 0) throw new Error('Marca primero lo que quieres borrar');
-  const bx = x0 / k0, by = y0 / k0, bw = (x1 - x0 + 1) / k0, bh = (y1 - y0 + 1) / k0;
-  // 2) zona a enviar: mucho contexto (toda la foto si el objeto no es diminuto), sin relleno gris
-  let rx = 0, ry = 0, rw = W, rh = H;
-  if (Math.max(bw / W, bh / H) < 0.12) {
-    const side = Math.max(Math.max(bw, bh) * 3.5, Math.min(W, H) * 0.6);
-    rw = Math.min(W, side); rh = Math.min(H, side);
-    const [ax, ay] = G.nearestRatio(W, H).split(':').map(Number), A = ax / ay; // misma forma que la foto
-    if (rw / rh > A) rw = Math.min(W, rh * A); else rh = Math.min(H, rw / A);
-    rw = Math.round(rw); rh = Math.round(rh);
-    rx = Math.max(0, Math.min(W - rw, Math.round(bx + bw / 2 - rw / 2))); ry = Math.max(0, Math.min(H - rh, Math.round(by + bh / 2 - rh / 2)));
-  }
-  const ratio = G.nearestRatio(rw, rh);
-  const s = Math.min(1, 2048 / Math.max(rw, rh));
-  const cw = Math.round(rw * s), ch = Math.round(rh * s);
-  const img1 = canvas(cw, ch), i1 = img1.getContext('2d');
-  i1.imageSmoothingQuality = 'high'; i1.drawImage(base, rx, ry, rw, rh, 0, 0, cw, ch);
-  const mk = buildMask(cw, ch, rx, ry, s);
-  const tint = canvas(cw, ch), tx = tint.getContext('2d');
-  tx.drawImage(mk, 0, 0); tx.globalCompositeOperation = 'source-in'; tx.fillStyle = '#ff00ff'; tx.fillRect(0, 0, cw, ch);
-  const img2 = canvas(cw, ch), i2 = img2.getContext('2d');
-  i2.drawImage(img1, 0, 0); i2.globalAlpha = 0.7; i2.drawImage(tint, 0, 0); i2.globalAlpha = 1;
-  onStep && onStep('Borrando con Nano Banana… (10–40 s)');
-  const quality = localStorage.getItem('eto.aiQuality') === 'fast' ? 'fast' : 'high';
-  const r = await G.generateImage({
-    prompt: 'You are a photo retoucher doing object removal. Image 1 is the original photo. Image 2 is the same photo where the area to remove is painted with translucent magenta. ' +
-      'Return image 1 with everything under the magenta area removed (including its shadow and reflection) and replaced by the background that would naturally be behind it, continuing the surrounding textures, water, plants, lines, lighting, colors, sharpness and grain. ' +
-      'Critical: keep EXACTLY the same framing, size, zoom and composition as image 1 — do not crop, zoom, shift, rotate or re-frame. Do not change any person, face or object outside the magenta area. Do not add new objects. No magenta in the output.',
-    images: [img1, img2], quality, aspect: ratio,
-  });
-  onStep && onStep('Ajustando el resultado a tu foto…');
-  await new Promise((res) => setTimeout(res, 20));
-  // 3) alinear el resultado con la foto enviada
-  const reg = registerResult(img1, r.img, mk, cw, ch);
-  if (reg.err > 22) { r.img.close && r.img.close(); throw new Error('Gemini cambió el encuadre de la foto y el resultado no encaja'); }
-  // 4) sólo se trabaja en la caja del objeto (+ margen para el borde suave): poca memoria en iPhone
-  const q = Math.max(1, Math.round(Math.max(bw, bh) / 24));
-  const mg = Math.ceil(Math.max(bw, bh) * 0.25 + q * 3);
-  const X0 = Math.max(0, Math.floor(bx - mg)), Y0 = Math.max(0, Math.floor(by - mg));
-  const mw = Math.min(W - X0, Math.ceil(bw + mg * 2)), mh = Math.min(H - Y0, Math.ceil(bh + mg * 2));
-  const patch = canvas(mw, mh), px = patch.getContext('2d', { willReadFrequently: true });
-  px.imageSmoothingQuality = 'high';
-  // rectángulo del resultado en coordenadas de la foto
-  px.drawImage(r.img, rx + reg.x / s - X0, ry + reg.y / s - Y0, reg.w / s, reg.h / s);
-  r.img.close && r.img.close();
-  const full = buildMask(mw, mh, X0, Y0, 1);
-  const soft = canvas(mw, mh), so = soft.getContext('2d');
-  const tiny = canvas(Math.max(1, Math.round(mw / q)), Math.max(1, Math.round(mh / q)));
-  const ti = tiny.getContext('2d'); ti.imageSmoothingQuality = 'high'; ti.drawImage(full, 0, 0, tiny.width, tiny.height);
-  so.drawImage(full, 0, 0); so.imageSmoothingQuality = 'high';
-  for (let i = 0; i < 2; i++) so.drawImage(tiny, 0, 0, mw, mh); // ensancha y difumina el borde
-  // 5) igualar color: compara la zona alrededor del objeto (fuera de la máscara) entre foto y resultado
-  {
-    const P = px.getImageData(0, 0, mw, mh), O = base.getContext('2d').getImageData(X0, Y0, mw, mh).data;
-    const F = full.getContext('2d').getImageData(0, 0, mw, mh).data;
-    const so2 = [0, 0, 0], sp = [0, 0, 0]; let n = 0;
-    const step = Math.max(1, Math.round(Math.sqrt((mw * mh) / 40000)));
-    for (let y = 0; y < mh; y += step) for (let x = 0; x < mw; x += step) {
-      const i = (y * mw + x) * 4; if (F[i + 3] > 4 || P.data[i + 3] < 250) continue;
-      for (let c = 0; c < 3; c++) { so2[c] += O[i + c]; sp[c] += P.data[i + c]; } n++;
-    }
-    if (n > 30) {
-      const off = so2.map((v, c) => Math.max(-40, Math.min(40, (v - sp[c]) / n)));
-      if (off.some((v) => Math.abs(v) > 1.5)) {
-        for (let i = 0; i < P.data.length; i += 4) for (let c = 0; c < 3; c++) P.data[i + c] += off[c];
-        px.putImageData(P, 0, 0);
-      }
-    }
-  }
-  px.globalCompositeOperation = 'destination-in'; px.drawImage(soft, 0, 0);
-  ed.toolPatch({ x: X0, y: Y0, w: mw, h: mh }, (c) => c.drawImage(patch, X0, Y0));
-  return true;
-}
