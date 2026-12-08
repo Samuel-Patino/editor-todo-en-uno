@@ -1,22 +1,75 @@
 // Borrado de objetos con LaMa (en el dispositivo). Sólo se reemplazan los píxeles marcados (con borde suave);
 // el resto de la foto queda intacto a su resolución original.
+//
+// Memoria: en iPhone se usa la versión ligera (sólo CPU) y no se precarga. Si la página se cierra mientras
+// LaMa trabaja (iOS la cierra cuando falta memoria), al volver se detecta y se baja un nivel:
+// WebGPU → CPU → borrado rápido, para que no vuelva a pasar.
 import { canvas } from './ui.js';
 
 const N = 512;
-let worker = null, seq = 0;
+const BUSY = 'eto.lamaBusy', BAD = 'eto.lamaBad';
+export const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+let lamaCrashed = false;
+/** true si la página se cerró la última vez mientras LaMa trabajaba (sólo se informa una vez) */
+export function takeCrash() { const c = lamaCrashed; lamaCrashed = false; return c; }
+(() => {
+  try {
+    const busy = localStorage.getItem(BUSY);
+    if (!busy) return;
+    localStorage.removeItem(BUSY);
+    markBad(busy);
+    lamaCrashed = true;
+  } catch { /* */ }
+})();
+
+function badModes() {
+  try {
+    const b = JSON.parse(localStorage.getItem(BAD) || 'null');
+    if (!b || Date.now() - b.t > 3 * 864e5) return []; // se vuelve a intentar a los 3 días
+    return b.modes || [];
+  } catch { return []; }
+}
+function markBad(mode) {
+  const modes = [...new Set([...badModes(), mode])];
+  try { localStorage.setItem(BAD, JSON.stringify({ modes, t: Date.now() })); } catch { /* */ }
+}
+
+/** 'webgpu' | 'wasm' | 'off' (off = este dispositivo no puede con LaMa: usar el relleno rápido) */
+export function lamaMode() {
+  const bad = badModes();
+  if (bad.includes('wasm')) return 'off';
+  if (IOS || !('gpu' in navigator) || bad.includes('webgpu')) return 'wasm';
+  return 'webgpu';
+}
+
+let worker = null, wmode = null, seq = 0;
 const pending = new Map();
 
-function getWorker(onStage) {
+function setBusy() { try { if (pending.size) localStorage.setItem(BUSY, wmode); else localStorage.removeItem(BUSY); } catch { /* */ } }
+
+function getWorker() {
+  const mode = lamaMode();
+  if (worker && wmode !== mode) freeLama();
   if (!worker) {
-    worker = new Worker(new URL('./lama-worker.js', import.meta.url), { type: 'module' });
+    wmode = mode;
+    worker = new Worker(new URL('./lama-worker.js?ep=' + mode, import.meta.url), { type: 'module' });
     worker.onmessage = (e) => {
-      const m = e.data, job = pending.get(m.id) || [...pending.values()][0];
+      const m = e.data;
+      if (m.ready != null) { if (!m.ready && /memory|alloc|abort/i.test(m.error || '')) markBad(wmode); return; }
+      if (m.id == null) { for (const j of pending.values()) j.onStage && j.onStage(m); return; } // descarga / preparación
+      const job = pending.get(m.id);
       if (!job) return;
-      if (m.stage || m.progress != null) job.onStage && job.onStage(m);
-      if (m.done) { pending.delete(m.id); job.res(m); }
-      if (m.error) { pending.delete(m.id); job.rej(new Error(m.error)); }
+      if (m.stage || m.progress != null) job.onStage && job.onStage({ ...m, ep: m.ep || wmode });
+      if (m.done) { pending.delete(m.id); setBusy(); job.res(m); }
+      if (m.error) { pending.delete(m.id); if (/memory|alloc|abort/i.test(m.error)) markBad(wmode); setBusy(); job.rej(new Error(m.error)); }
     };
-    worker.onerror = (e) => { for (const j of pending.values()) j.rej(new Error(e.message || 'Error en la IA de borrado')); pending.clear(); worker.terminate(); worker = null; };
+    worker.onerror = (e) => {
+      e.preventDefault && e.preventDefault();
+      const err = new Error(e.message || 'Error en la IA de borrado');
+      for (const j of pending.values()) j.rej(err);
+      pending.clear(); freeLama();
+    };
   }
   return worker;
 }
@@ -24,9 +77,17 @@ function getWorker(onStage) {
 function runLama(image, mask, onStage) {
   return new Promise((res, rej) => {
     const id = ++seq;
-    pending.set(id, { res, rej, onStage });
-    getWorker().postMessage({ id, image, mask }, [image.buffer, mask.buffer]);
+    const w = getWorker();
+    pending.set(id, { res, rej, onStage }); setBusy();
+    w.postMessage({ id, image, mask }, [image.buffer, mask.buffer]);
   });
+}
+
+/** Cierra el worker y libera la memoria del modelo (iPhone: al salir de la herramienta) */
+export function freeLama() {
+  if (worker) { worker.terminate(); worker = null; }
+  for (const j of pending.values()) j.rej(new Error('cancelado'));
+  pending.clear(); setBusy();
 }
 
 /**
@@ -35,6 +96,7 @@ function runLama(image, mask, onStage) {
  * Devuelve { rect, data: ImageData } de la zona modificada (o null si no hay máscara).
  */
 export async function lamaInpaint(base, maskAt, onStage) {
+  if (lamaMode() === 'off') throw new Error('LaMa desactivada en este dispositivo');
   const W = base.width, H = base.height;
   // 1) caja del objeto a baja resolución
   const k0 = Math.min(1, 640 / Math.max(W, H)), sw = Math.max(1, Math.round(W * k0)), sh = Math.max(1, Math.round(H * k0));
@@ -42,20 +104,21 @@ export async function lamaInpaint(base, maskAt, onStage) {
   let x0 = sw, y0 = sh, x1 = -1, y1 = -1;
   for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) if (sd[(y * sw + x) * 4 + 3] > 10) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
   if (x1 < 0) return null;
-  const bx = x0 / k0, by = y0 / k0, bw = (x1 - x0 + 1) / k0, bh = (y1 - y0 + 1) / k0;
+  const bx = (x0 - 1) / k0, by = (y0 - 1) / k0, bw = (x1 - x0 + 3) / k0, bh = (y1 - y0 + 3) / k0;
   // 2) recorte cuadrado con contexto alrededor (LaMa trabaja a 512×512). Objetos pequeños: a resolución nativa.
   let side = Math.max(bw, bh) * 1.9 + 48;
   side = Math.max(side, Math.min(N, W, H));
   side = Math.min(side, Math.max(W, H));
   const cw = Math.round(Math.min(side, W)), ch = Math.round(Math.min(side, H));
   const cx = Math.round(Math.max(0, Math.min(W - cw, bx + bw / 2 - cw / 2))), cy = Math.round(Math.max(0, Math.min(H - ch, by + bh / 2 - ch / 2)));
-  // 3) entrada 512×512
+  // 3) entrada 512×512 (máscara dibujada ya a escala pequeña: poca memoria)
   const ic = canvas(N, N), ix = ic.getContext('2d', { willReadFrequently: true });
   ix.imageSmoothingQuality = 'high'; ix.drawImage(base, cx, cy, cw, ch, 0, 0, N, N);
   const px = ix.getImageData(0, 0, N, N).data;
-  const hole = maskAt(cw, ch, cx, cy, 1);
+  const ks = N / Math.max(cw, ch);
+  const holeS = maskAt(Math.max(1, Math.round(cw * ks)), Math.max(1, Math.round(ch * ks)), cx, cy, ks);
   const mc = canvas(N, N), mx = mc.getContext('2d', { willReadFrequently: true });
-  mx.drawImage(hole, 0, 0, N, N);
+  mx.drawImage(holeS, 0, 0, N, N);
   const md = mx.getImageData(0, 0, N, N).data;
   const image = new Float32Array(3 * N * N), mask = new Float32Array(N * N);
   for (let i = 0; i < N * N; i++) {
@@ -69,21 +132,34 @@ export async function lamaInpaint(base, maskAt, onStage) {
     od.data[i * 4] = out[i]; od.data[i * 4 + 1] = out[i + N * N]; od.data[i * 4 + 2] = out[i + 2 * N * N]; od.data[i * 4 + 3] = 255;
   }
   ox.putImageData(od, 0, 0);
-  // 5) pegar sólo dentro de la máscara (con borde suave), a la resolución del recorte
+  // 5) pegar sólo dentro de la máscara (con borde suave), a resolución completa pero sólo en la caja del objeto
   const q = Math.max(1, Math.round(Math.max(cw, ch) / 160));
-  const soft = canvas(cw, ch), so = soft.getContext('2d');
+  const mg = q * 3 + 4;
+  const X0 = Math.max(cx, Math.floor(bx - mg)), Y0 = Math.max(cy, Math.floor(by - mg));
+  const X1 = Math.min(cx + cw, Math.ceil(bx + bw + mg)), Y1 = Math.min(cy + ch, Math.ceil(by + bh + mg));
+  const pw = X1 - X0, ph = Y1 - Y0;
+  if (pw <= 0 || ph <= 0) return null;
+  const hole = maskAt(pw, ph, X0, Y0, 1);
+  const soft = canvas(pw, ph), so = soft.getContext('2d');
   so.drawImage(hole, 0, 0);
-  const tiny = canvas(Math.max(1, Math.round(cw / q)), Math.max(1, Math.round(ch / q))), tx = tiny.getContext('2d');
+  const tiny = canvas(Math.max(1, Math.round(pw / q)), Math.max(1, Math.round(ph / q))), tx = tiny.getContext('2d');
   tx.imageSmoothingQuality = 'high'; tx.drawImage(hole, 0, 0, tiny.width, tiny.height);
-  so.imageSmoothingQuality = 'high'; so.drawImage(tiny, 0, 0, cw, ch);
-  const res = canvas(cw, ch), rx = res.getContext('2d', { willReadFrequently: true });
-  rx.drawImage(base, cx, cy, cw, ch, 0, 0, cw, ch);
-  const fill = canvas(cw, ch), fx = fill.getContext('2d');
-  fx.imageSmoothingQuality = 'high'; fx.drawImage(oc, 0, 0, cw, ch);
+  so.imageSmoothingQuality = 'high'; so.drawImage(tiny, 0, 0, pw, ph);
+  hole.width = hole.height = 0; tiny.width = tiny.height = 0;
+  const res = canvas(pw, ph), rx = res.getContext('2d', { willReadFrequently: true });
+  rx.drawImage(base, X0, Y0, pw, ph, 0, 0, pw, ph);
+  const fill = canvas(pw, ph), fx = fill.getContext('2d');
+  fx.imageSmoothingQuality = 'high'; fx.drawImage(oc, cx - X0, cy - Y0, cw, ch);
   fx.globalCompositeOperation = 'destination-in'; fx.drawImage(soft, 0, 0);
   rx.drawImage(fill, 0, 0);
-  return { rect: { x: cx, y: cy, w: cw, h: ch }, data: rx.getImageData(0, 0, cw, ch), ep: r.ep };
+  soft.width = soft.height = 0; fill.width = fill.height = 0;
+  const data = rx.getImageData(0, 0, pw, ph);
+  res.width = res.height = 0;
+  return { rect: { x: X0, y: Y0, w: pw, h: ph }, data, ep: r.ep };
 }
 
-/** Descarga y prepara el modelo por adelantado (opcional) */
-export function preloadLama() { try { getWorker().postMessage({ type: 'preload' }); } catch { /* */ } }
+/** Descarga y prepara el modelo por adelantado (no en iPhone, para no gastar memoria antes de tiempo) */
+export function preloadLama() {
+  if (IOS || lamaMode() === 'off') return;
+  try { getWorker().postMessage({ type: 'preload' }); } catch { /* */ }
+}

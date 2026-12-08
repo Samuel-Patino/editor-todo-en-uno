@@ -166,7 +166,12 @@ function removeTool(id, label, magic) {
     open(ed, panel) {
       this.size = 36; this.strokes = []; this.masks = []; this.auto = true;
       this.prevMask = canvas(ed.basePrev.width, ed.basePrev.height);
-      import('../core/lama.js').then((m) => m.preloadLama()); // la IA de borrado se prepara mientras eliges
+      import('../core/lama.js').then((m) => {
+        m.preloadLama(); // la IA de borrado se prepara mientras eliges (no en iPhone)
+        if (m.takeCrash()) {
+          toast(m.lamaMode() === 'off' ? 'La IA de borrado necesita más memoria de la que tiene este teléfono: se usa el borrado rápido.' : 'La IA de borrado se cerró por falta de memoria: ahora usa un modo más ligero.', 5000);
+        }
+      });
       if (magic) {
         const row = ed.iconRow([{ id: 'tap', label: 'Tocar', icon: 'tap' }, { id: 'brush', label: 'Pincel', icon: 'brush' }, { id: 'erase', label: 'Quitar', icon: 'eraser' }], 'tap', (m) => { this.mode = m; });
         panel.append(row, h('div', { class: 'hint' }, 'Toca el objeto o persona y se borra solo. Con el pincel, pinta y suelta.'));
@@ -232,7 +237,7 @@ function removeTool(id, label, magic) {
           res = await lamaInpaint(ed.base, maskAt, (m) => {
             if (m.stage === 'download') b.set(m.progress, 'Descargando la IA de borrado (sólo la primera vez)…');
             else if (m.stage === 'init') b.set(null, 'Preparando la IA de borrado…');
-            else if (m.stage === 'run') b.set(null, 'Borrando con IA…');
+            else if (m.stage === 'run') b.set(null, m.ep === 'wasm' ? 'Borrando con IA… (en el teléfono tarda unos 20–40 s)' : 'Borrando con IA…');
           });
         } catch (e) {
           console.warn('LaMa falló, uso el relleno rápido', e);
@@ -246,6 +251,7 @@ function removeTool(id, label, magic) {
       this.clear(ed);
     },
     onBaseChange(ed) { this.clear(ed); },
+    close() { import('../core/lama.js').then((m) => { if (m.IOS) m.freeLama(); }); },
     drawUI(ed, ctx, ui) { if (this.mode === 'tap' && !(ed._brushPrevUntil > performance.now())) return; ed.drawBrush(ctx, ui, this.size / 2); },
   };
 }

@@ -1,7 +1,7 @@
 // Service worker: funcionamiento sin conexión.
 // - App: "stale-while-revalidate" (se actualiza sola en segundo plano).
 // - Librerías y modelos de IA: caché permanente tras la primera descarga.
-const VERSION = 'eto-v13';
+const VERSION = 'eto-v14';
 const CORE = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/core/ui.js', 'js/core/icons.js', 'js/core/gl.js', 'js/core/overlay.js', 'js/core/presets.js',
