@@ -166,8 +166,8 @@ function removeTool(id, label, magic) {
     open(ed, panel) {
       this.size = 36; this.strokes = []; this.masks = []; this.auto = true;
       this.prevMask = canvas(ed.basePrev.width, ed.basePrev.height);
+      import('../core/lama.js').then((m) => m.preloadLama()); // la IA de borrado se prepara mientras eliges
       // motor de relleno: rápido (en el teléfono) o Nano Banana (Gemini, con tu clave)
-      this.engine = 'fast'; // la conexión con Gemini se retiró (requiere facturación de pago)
       if (magic) {
         const row = ed.iconRow([{ id: 'tap', label: 'Tocar', icon: 'tap' }, { id: 'brush', label: 'Pincel', icon: 'brush' }, { id: 'erase', label: 'Quitar', icon: 'eraser' }], 'tap', (m) => { this.mode = m; });
         panel.append(row, h('div', { class: 'hint' }, 'Toca el objeto o persona y se borra solo. Con el pincel, pinta y suelta.'));
@@ -223,21 +223,24 @@ function removeTool(id, label, magic) {
     async run(ed) {
       if (!this.strokes.length && !this.masks.length) return toast('Marca primero lo que quieres borrar');
       const W = ed.base.width, H = ed.base.height;
-      const { inpaintMasked } = await import('../core/inpaint.js');
-      const b = busy(this.engine === 'ai' ? 'Preparando…' : 'Borrando y rellenando…');
-      if (this.engine === 'ai') {
-        try {
-          const { aiRemove } = await import('./tools-cloud.js');
-          const ok = await aiRemove(ed, (w, h2, rx, ry, k) => this.buildMask(W, H, w, h2, rx, ry, k), (m) => b.set(null, m));
-          if (ok) { this.done = true; b.close(); this.clear(ed); return; }
-        } catch (e) {
-          // no se usa el modo rápido a escondidas: la selección queda marcada para reintentar o cambiar de modo
-          console.error(e); b.close(); (await import('../core/gemini.js')).showAiError(e); return;
-        }
-        b.set(null, 'Borrando y rellenando…');
-      }
+      const maskAt = (w, h2, rx, ry, k) => this.buildMask(W, H, w, h2, rx, ry, k);
+      const b = busy('Borrando con IA…');
       try {
-        const res = await inpaintMasked(ed.base, (w, h2, rx, ry, k) => this.buildMask(W, H, w, h2, rx, ry, k), (p) => b.set(p));
+        // LaMa (IA de borrado en el teléfono); si no se puede cargar, relleno rápido
+        let res = null;
+        try {
+          const { lamaInpaint } = await import('../core/lama.js');
+          res = await lamaInpaint(ed.base, maskAt, (m) => {
+            if (m.stage === 'download') b.set(m.progress, 'Descargando la IA de borrado (sólo la primera vez)…');
+            else if (m.stage === 'init') b.set(null, 'Preparando la IA de borrado…');
+            else if (m.stage === 'run') b.set(null, 'Borrando con IA…');
+          });
+        } catch (e) {
+          console.warn('LaMa falló, uso el relleno rápido', e);
+          b.set(0, 'Borrando y rellenando…');
+          const { inpaintMasked } = await import('../core/inpaint.js');
+          res = await inpaintMasked(ed.base, maskAt, (p) => b.set(p));
+        }
         if (res) ed.toolPatch(res.rect, (ctx) => ctx.putImageData(res.data, res.rect.x, res.rect.y));
         this.done = true;
       } catch (e) { console.error(e); toast('Error: ' + e.message); } finally { b.close(); }

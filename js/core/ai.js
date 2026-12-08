@@ -113,11 +113,17 @@ export async function magicSelect(img, x, y) {
   const small = scaledCanvas(img, 1024);
   return new Promise((resolve) => {
     cache.magic.segment(small, { keypoint: { x, y } }, (r) => {
-      // la máscara de confianza del modelo es la del FONDO → primer plano = 1 - valor
-      const m = r.confidenceMasks[0];
-      const f = m.getAsFloat32Array(), out = new Float32Array(f.length);
-      for (let i = 0; i < f.length; i++) out[i] = 1 - f[i];
-      resolve({ w: m.width, h: m.height, data: out });
+      // según el dispositivo/delegado la máscara llega como primer plano o como fondo:
+      // se decide mirando el valor alrededor del punto tocado (ahí siempre debe ser primer plano)
+      const m = r.confidenceMasks[r.confidenceMasks.length > 1 ? 1 : 0];
+      const f = m.getAsFloat32Array(), W = m.width, H = m.height;
+      const px = Math.min(W - 1, Math.max(0, Math.round(x * W))), py = Math.min(H - 1, Math.max(0, Math.round(y * H)));
+      let acc = 0, n = 0;
+      for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) { const xx = px + dx, yy = py + dy; if (xx >= 0 && yy >= 0 && xx < W && yy < H) { acc += f[yy * W + xx]; n++; } }
+      const invert = acc / n < 0.5;
+      const out = new Float32Array(f.length);
+      for (let i = 0; i < f.length; i++) out[i] = invert ? 1 - f[i] : f[i];
+      resolve({ w: W, h: H, data: out });
     });
   });
 }
