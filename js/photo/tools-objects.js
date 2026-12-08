@@ -167,9 +167,7 @@ function removeTool(id, label, magic) {
       this.size = 36; this.strokes = []; this.masks = []; this.auto = true;
       this.prevMask = canvas(ed.basePrev.width, ed.basePrev.height);
       // motor de relleno: rápido (en el teléfono) o Nano Banana (Gemini, con tu clave)
-      const ek = 'eto.removeEngine.' + id;
-      this.engine = localStorage.getItem(ek) || (magic && localStorage.getItem('eto.geminiKey') ? 'ai' : 'fast');
-      panel.append(chips([{ id: 'fast', label: 'Rápido (en el teléfono)' }, { id: 'ai', label: '✨ Nano Banana (mejor)' }], this.engine, (e) => { this.engine = e; localStorage.setItem(ek, e); if (this.strokes.length || this.masks.length) this.run(ed); }));
+      this.engine = 'fast'; // la conexión con Gemini se retiró (requiere facturación de pago)
       if (magic) {
         const row = ed.iconRow([{ id: 'tap', label: 'Tocar', icon: 'tap' }, { id: 'brush', label: 'Pincel', icon: 'brush' }, { id: 'erase', label: 'Quitar', icon: 'eraser' }], 'tap', (m) => { this.mode = m; });
         panel.append(row, h('div', { class: 'hint' }, 'Toca el objeto o persona y se borra solo. Con el pincel, pinta y suelta.'));
@@ -335,8 +333,7 @@ const expandTool = {
         else { const [x, y] = a.split(':').map(Number), A = x / y; this.pad = { l: 0, r: 0, t: 0, b: 0 }; if (W / H > A) { const nh = W / A; this.pad.t = this.pad.b = (nh - H) / 2 / H; } else { const nw = H * A; this.pad.l = this.pad.r = (nw - W) / 2 / W; } }
         upd();
       }),
-      chips([{ id: 'fast', label: 'Relleno rápido' }, { id: 'ai', label: '✨ Relleno con IA (Nano Banana)' }], this.fill || 'fast', (f) => { this.fill = f; }),
-      h('div', { class: 'hint' }, 'Los bordes nuevos se rellenan (rápido: con la propia foto, sin conexión; IA: se inventa el resto de la escena). Tus píxeles originales no se tocan.'));
+      h('div', { class: 'hint' }, 'Los bordes nuevos se rellenan con la propia foto; tus píxeles originales no se tocan.'));
     ed.setActionSlider({ label: 'Ampliar', min: 0, max: 60, def: 15, fmt: (v) => v + '%', get: () => Math.round(this.pad.l * 100), set: (v) => { const k = v / 100; this.pad = { l: k, r: k, t: k, b: k }; upd(); } });
     upd();
   },

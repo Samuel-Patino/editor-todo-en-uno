@@ -189,6 +189,8 @@ if ('launchQueue' in window) {
 }
 
 goHome();
+// la conexión con Gemini se retiró: borra cualquier clave que quedara guardada en el dispositivo
+for (const k of Object.keys(localStorage)) if (k.startsWith('eto.gemini') || k.startsWith('eto.removeEngine')) localStorage.removeItem(k);
 checkRecovery();
 
 /** Si la app se cerró en medio de una edición, ofrecer continuarla */

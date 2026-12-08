@@ -1,6 +1,9 @@
 // Herramientas de IA generativa en la nube (Gemini · Nano Banana) con la clave del propio usuario:
 // Look IA, Editor IA con referencia, Arte IA y Avatares. Nada sale del dispositivo hasta pulsar "Generar".
-import { h, chips, toast, busy, canvas, pickFiles, loadImageFile, promptText } from '../core/ui.js';
+import { h, chips, toast, busy, canvas, pickFiles, loadImageFile, promptText, soonBox } from '../core/ui.js';
+
+/** Desactivado: Gemini exige facturación de pago para generar imágenes. Se reactivará con otro modelo. */
+export const CLOUD_ENABLED = false;
 import { icon } from '../core/icons.js';
 import { newImage } from '../core/overlay.js';
 
@@ -25,6 +28,7 @@ function cloudTool({ id, label, icon: ic, presets = [], build, refs = false, hin
   return {
     id, label, icon: ic, history: false,
     async open(ed, panel) {
+      if (!CLOUD_ENABLED) { panel.append(soonBox(`${label}: próximamente, con un modelo de IA gratuito.`)); return; }
       this.ed = ed; this.panel = panel;
       this.results = []; this.sel = -1; this.mix = 100; this.as = 'photo';
       this.preset = presets[0]?.id || 'idea'; this.idea = ''; this.refs = [];
