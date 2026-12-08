@@ -219,3 +219,7 @@ input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;bac
 .rec-time{font-size:10.5px;color:var(--fg3)}
 .rec-badge{position:absolute;left:6px;bottom:6px;font-size:11px;background:rgba(0,0,0,.55);border-radius:6px;padding:1px 5px}
 .rec-del{position:absolute;top:4px;right:4px;width:22px;height:22px;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;font-size:15px;line-height:20px}
+.pt-menu{position:fixed;z-index:60;display:flex;gap:4px;padding:4px;border-radius:12px;background:rgba(28,28,36,.96);border:1px solid var(--line);box-shadow:0 6px 24px rgba(0,0,0,.5)}
+.pt-menu button{display:flex;align-items:center;gap:6px;padding:8px 12px;border:0;border-radius:9px;background:none;color:var(--fg);font-size:13px}
+.pt-menu button:active{background:var(--bg3)}
+.pt-menu svg{width:17px;height:17px}

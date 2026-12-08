@@ -232,10 +232,66 @@ export async function aiExpand(ed, d) {
   return out;
 }
 
+/** luminancia de una imagen reescalada a w×h */
+function lumaOf(img, w, h) {
+  const c = canvas(w, h), x = c.getContext('2d', { willReadFrequently: true });
+  x.imageSmoothingQuality = 'high'; x.drawImage(img, 0, 0, w, h);
+  const d = x.getImageData(0, 0, w, h).data, L = new Float32Array(w * h);
+  for (let i = 0; i < L.length; i++) L[i] = d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114;
+  return L;
+}
+
+/**
+ * Gemini a veces devuelve la imagen con otro encuadre (zoom, desplazamiento u otra proporción).
+ * Busca el rectángulo (en coordenadas de la imagen enviada cw×ch) donde encaja el resultado,
+ * comparando sólo fuera de la zona borrada. Devuelve { x, y, w, h, err }.
+ */
+function registerResult(sent, res, maskSmall, cw, ch) {
+  const k = 150 / Math.max(cw, ch), aw = Math.max(8, Math.round(cw * k)), ah = Math.max(8, Math.round(ch * k));
+  const A = lumaOf(sent, aw, ah);
+  const md = (() => { const c = canvas(aw, ah), x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(maskSmall, 0, 0, aw, ah); return x.getImageData(0, 0, aw, ah).data; })();
+  const idx = []; for (let j = 0; j < ah; j++) for (let i = 0; i < aw; i++) if (md[(j * aw + i) * 4 + 3] < 8) idx.push(j * aw + i);
+  if (idx.length < 50) return { x: 0, y: 0, w: cw, h: ch, err: 0 };
+  const ra = res.width / res.height, rk = 300 / Math.max(res.width, res.height);
+  const RW = Math.max(8, Math.round(res.width * rk)), RH = Math.max(8, Math.round(res.height * rk));
+  const R = lumaOf(res, RW, RH);
+  const score = (x0, y0, w, h) => {
+    let e = 0, n = 0;
+    for (let t = 0; t < idx.length; t += 2) {
+      const p = idx[t], i = p % aw, j = (p / aw) | 0;
+      const u = ((i + 0.5 - x0) / w) * RW, v = ((j + 0.5 - y0) / h) * RH;
+      if (u < 0 || v < 0 || u >= RW - 1 || v >= RH - 1) continue;
+      const u0 = u | 0, v0 = v | 0, fu = u - u0, fv = v - v0, q = v0 * RW + u0;
+      const r = (R[q] * (1 - fu) + R[q + 1] * fu) * (1 - fv) + (R[q + RW] * (1 - fu) + R[q + RW + 1] * fu) * fv;
+      e += Math.abs(A[p] - r); n++;
+    }
+    return n < idx.length * 0.4 ? 1e9 : e / n + (1 - n / (idx.length / 2)) * 40;
+  };
+  let best = { x: 0, y: 0, w: aw, h: ah, err: 1e9 };
+  const bases = [[0, 0, aw, ah]];
+  const cwv = Math.max(aw, ah * ra); bases.push([(aw - cwv) / 2, (ah - cwv / ra) / 2, cwv, cwv / ra]);
+  const ctv = Math.min(aw, ah * ra); bases.push([(aw - ctv) / 2, (ah - ctv / ra) / 2, ctv, ctv / ra]);
+  for (const [bx, by, bw, bh] of bases) {
+    for (let f = 0.9; f <= 1.101; f += 0.02) for (let dx = -0.06; dx <= 0.061; dx += 0.015) for (let dy = -0.06; dy <= 0.061; dy += 0.015) {
+      const w = bw * f, h = bh * f, x = bx + (bw - w) / 2 + dx * aw, y = by + (bh - h) / 2 + dy * ah;
+      const e = score(x, y, w, h); if (e < best.err) best = { x, y, w, h, err: e };
+    }
+  }
+  // refinamiento fino alrededor del mejor
+  for (let it = 0; it < 2; it++) {
+    const b0 = { ...best }, st = it ? 0.002 : 0.005;
+    for (let f = -2; f <= 2; f++) for (let dx = -3; dx <= 3; dx++) for (let dy = -3; dy <= 3; dy++) {
+      const s2 = 1 + f * st * 2, w = b0.w * s2, h = b0.h * s2, x = b0.x + (b0.w - w) / 2 + dx * st * aw, y = b0.y + (b0.h - h) / 2 + dy * st * ah;
+      const e = score(x, y, w, h); if (e < best.err) best = { x, y, w, h, err: e };
+    }
+  }
+  return { x: best.x / k, y: best.y / k, w: best.w / k, h: best.h / k, err: best.err };
+}
+
 /**
  * Remover con Nano Banana. buildMask(w, h, rx, ry, k) devuelve la máscara (blanco = borrar) del rectángulo
- * (rx, ry) de la foto a escala k. Sólo se reemplazan los píxeles dentro de la máscara (con borde suave):
- * el resto de la foto queda intacto, a su resolución original.
+ * (rx, ry) de la foto a escala k. Sólo se reemplazan los píxeles dentro de la máscara (con borde suave),
+ * después de alinear el resultado con la foto: el resto queda intacto, a su resolución original.
  */
 export async function aiRemove(ed, buildMask, onStep) {
   const G = await gem();
@@ -247,47 +303,75 @@ export async function aiRemove(ed, buildMask, onStep) {
   let x0 = sw, y0 = sh, x1 = -1, y1 = -1;
   for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) if (d[(y * sw + x) * 4 + 3] > 20) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
   if (x1 < 0) throw new Error('Marca primero lo que quieres borrar');
-  let bx = x0 / k0, by = y0 / k0, bw = (x1 - x0 + 1) / k0, bh = (y1 - y0 + 1) / k0;
-  // 2) zona con contexto alrededor y con una proporción que Gemini admita
-  const ctxPad = Math.max(bw, bh) * 0.9 + Math.max(W, H) * 0.03;
-  let rw = Math.min(W, Math.max(bw + ctxPad * 2, Math.min(W, H) * 0.35)), rh = Math.min(H, Math.max(bh + ctxPad * 2, Math.min(W, H) * 0.35));
-  const ratio = G.nearestRatio(rw, rh), [ax, ay] = ratio.split(':').map(Number), A = ax / ay;
-  if (rw / rh > A) rh = Math.min(H, rw / A); else rw = Math.min(W, rh * A);
-  let rx = Math.round(bx + bw / 2 - rw / 2), ry = Math.round(by + bh / 2 - rh / 2);
-  rw = Math.round(rw); rh = Math.round(rh);
-  rx = Math.max(0, Math.min(W - rw, rx)); ry = Math.max(0, Math.min(H - rh, ry));
-  // si la foto no da para esa proporción, se rellena con gris (y luego se descarta)
-  let PW = rw, PH = rh; if (rw / rh > A) PH = rw / A; else PW = rh * A;
-  const s = Math.min(1, 2048 / Math.max(PW, PH));
-  const cw = Math.round(PW * s), ch = Math.round(PH * s), ox = (PW - rw) / 2 * s, oy = (PH - rh) / 2 * s;
+  const bx = x0 / k0, by = y0 / k0, bw = (x1 - x0 + 1) / k0, bh = (y1 - y0 + 1) / k0;
+  // 2) zona a enviar: mucho contexto (toda la foto si el objeto no es diminuto), sin relleno gris
+  let rx = 0, ry = 0, rw = W, rh = H;
+  if (Math.max(bw / W, bh / H) < 0.12) {
+    const side = Math.max(Math.max(bw, bh) * 3.5, Math.min(W, H) * 0.6);
+    rw = Math.min(W, side); rh = Math.min(H, side);
+    const [ax, ay] = G.nearestRatio(W, H).split(':').map(Number), A = ax / ay; // misma forma que la foto
+    if (rw / rh > A) rw = Math.min(W, rh * A); else rh = Math.min(H, rw / A);
+    rw = Math.round(rw); rh = Math.round(rh);
+    rx = Math.max(0, Math.min(W - rw, Math.round(bx + bw / 2 - rw / 2))); ry = Math.max(0, Math.min(H - rh, Math.round(by + bh / 2 - rh / 2)));
+  }
+  const ratio = G.nearestRatio(rw, rh);
+  const s = Math.min(1, 2048 / Math.max(rw, rh));
+  const cw = Math.round(rw * s), ch = Math.round(rh * s);
   const img1 = canvas(cw, ch), i1 = img1.getContext('2d');
-  i1.fillStyle = '#808080'; i1.fillRect(0, 0, cw, ch); i1.imageSmoothingQuality = 'high';
-  i1.drawImage(base, rx, ry, rw, rh, ox, oy, rw * s, rh * s);
-  const mk = buildMask(Math.round(rw * s), Math.round(rh * s), rx, ry, s);
-  const tint = canvas(mk.width, mk.height), tx = tint.getContext('2d');
-  tx.drawImage(mk, 0, 0); tx.globalCompositeOperation = 'source-in'; tx.fillStyle = '#ff00ff'; tx.fillRect(0, 0, tint.width, tint.height);
+  i1.imageSmoothingQuality = 'high'; i1.drawImage(base, rx, ry, rw, rh, 0, 0, cw, ch);
+  const mk = buildMask(cw, ch, rx, ry, s);
+  const tint = canvas(cw, ch), tx = tint.getContext('2d');
+  tx.drawImage(mk, 0, 0); tx.globalCompositeOperation = 'source-in'; tx.fillStyle = '#ff00ff'; tx.fillRect(0, 0, cw, ch);
   const img2 = canvas(cw, ch), i2 = img2.getContext('2d');
-  i2.drawImage(img1, 0, 0); i2.globalAlpha = 0.65; i2.drawImage(tint, ox, oy); i2.globalAlpha = 1;
+  i2.drawImage(img1, 0, 0); i2.globalAlpha = 0.7; i2.drawImage(tint, 0, 0); i2.globalAlpha = 1;
   onStep && onStep('Borrando con Nano Banana… (10–40 s)');
   const quality = localStorage.getItem('eto.aiQuality') === 'fast' ? 'fast' : 'high';
   const r = await G.generateImage({
-    prompt: 'Image 1 is a photo. Image 2 is the same photo with a translucent magenta overlay marking an area. Remove everything inside the marked area from image 1 (the object or person and its shadow or reflection) and fill it with what would naturally be behind it, matching the surrounding texture, lighting, perspective, colors, sharpness and grain. Return only the edited image 1 with exactly the same framing and composition. Do not add magenta, do not add anything new, and keep everything outside the marked area unchanged.',
+    prompt: 'You are a photo retoucher doing object removal. Image 1 is the original photo. Image 2 is the same photo where the area to remove is painted with translucent magenta. ' +
+      'Return image 1 with everything under the magenta area removed (including its shadow and reflection) and replaced by the background that would naturally be behind it, continuing the surrounding textures, water, plants, lines, lighting, colors, sharpness and grain. ' +
+      'Critical: keep EXACTLY the same framing, size, zoom and composition as image 1 — do not crop, zoom, shift, rotate or re-frame. Do not change any person, face or object outside the magenta area. Do not add new objects. No magenta in the output.',
     images: [img1, img2], quality, aspect: ratio,
   });
-  // 3) volver a la zona original (sin el relleno gris) y pegar sólo dentro de la máscara, con borde suave
-  const sx = r.img.width / cw, sy = r.img.height / ch;
-  const patch = canvas(rw, rh), px = patch.getContext('2d');
+  onStep && onStep('Ajustando el resultado a tu foto…');
+  await new Promise((res) => setTimeout(res, 20));
+  // 3) alinear el resultado con la foto enviada
+  const reg = registerResult(img1, r.img, mk, cw, ch);
+  if (reg.err > 22) { r.img.close && r.img.close(); throw new Error('Gemini cambió el encuadre de la foto y el resultado no encaja'); }
+  // 4) sólo se trabaja en la caja del objeto (+ margen para el borde suave): poca memoria en iPhone
+  const q = Math.max(1, Math.round(Math.max(bw, bh) / 24));
+  const mg = Math.ceil(Math.max(bw, bh) * 0.25 + q * 3);
+  const X0 = Math.max(0, Math.floor(bx - mg)), Y0 = Math.max(0, Math.floor(by - mg));
+  const mw = Math.min(W - X0, Math.ceil(bw + mg * 2)), mh = Math.min(H - Y0, Math.ceil(bh + mg * 2));
+  const patch = canvas(mw, mh), px = patch.getContext('2d', { willReadFrequently: true });
   px.imageSmoothingQuality = 'high';
-  px.drawImage(r.img, ox * sx, oy * sy, rw * s * sx, rh * s * sy, 0, 0, rw, rh);
+  // rectángulo del resultado en coordenadas de la foto
+  px.drawImage(r.img, rx + reg.x / s - X0, ry + reg.y / s - Y0, reg.w / s, reg.h / s);
   r.img.close && r.img.close();
-  const full = buildMask(rw, rh, rx, ry, 1);
-  const soft = canvas(rw, rh), so = soft.getContext('2d');
-  const q = Math.max(1, Math.round(Math.max(rw, rh) / 48)), tiny = canvas(Math.max(1, Math.round(rw / q)), Math.max(1, Math.round(rh / q)));
+  const full = buildMask(mw, mh, X0, Y0, 1);
+  const soft = canvas(mw, mh), so = soft.getContext('2d');
+  const tiny = canvas(Math.max(1, Math.round(mw / q)), Math.max(1, Math.round(mh / q)));
   const ti = tiny.getContext('2d'); ti.imageSmoothingQuality = 'high'; ti.drawImage(full, 0, 0, tiny.width, tiny.height);
-  so.drawImage(full, 0, 0);
-  so.globalCompositeOperation = 'lighten'; so.imageSmoothingQuality = 'high';
-  for (let i = 0; i < 2; i++) so.drawImage(tiny, 0, 0, rw, rh); // ensancha y difumina el borde
+  so.drawImage(full, 0, 0); so.imageSmoothingQuality = 'high';
+  for (let i = 0; i < 2; i++) so.drawImage(tiny, 0, 0, mw, mh); // ensancha y difumina el borde
+  // 5) igualar color: compara la zona alrededor del objeto (fuera de la máscara) entre foto y resultado
+  {
+    const P = px.getImageData(0, 0, mw, mh), O = base.getContext('2d').getImageData(X0, Y0, mw, mh).data;
+    const F = full.getContext('2d').getImageData(0, 0, mw, mh).data;
+    const so2 = [0, 0, 0], sp = [0, 0, 0]; let n = 0;
+    const step = Math.max(1, Math.round(Math.sqrt((mw * mh) / 40000)));
+    for (let y = 0; y < mh; y += step) for (let x = 0; x < mw; x += step) {
+      const i = (y * mw + x) * 4; if (F[i + 3] > 4 || P.data[i + 3] < 250) continue;
+      for (let c = 0; c < 3; c++) { so2[c] += O[i + c]; sp[c] += P.data[i + c]; } n++;
+    }
+    if (n > 30) {
+      const off = so2.map((v, c) => Math.max(-40, Math.min(40, (v - sp[c]) / n)));
+      if (off.some((v) => Math.abs(v) > 1.5)) {
+        for (let i = 0; i < P.data.length; i += 4) for (let c = 0; c < 3; c++) P.data[i + c] += off[c];
+        px.putImageData(P, 0, 0);
+      }
+    }
+  }
   px.globalCompositeOperation = 'destination-in'; px.drawImage(soft, 0, 0);
-  ed.toolPatch({ x: rx, y: ry, w: rw, h: rh }, (c) => c.drawImage(patch, rx, ry));
+  ed.toolPatch({ x: X0, y: Y0, w: mw, h: mh }, (c) => c.drawImage(patch, X0, Y0));
   return true;
 }

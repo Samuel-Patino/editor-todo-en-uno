@@ -87,7 +87,8 @@ export function faceOps(pts, vals) {
   const toward = (p, k, rad) => { const d = [F.c[0] - p[0], F.c[1] - p[1]]; const l = Math.hypot(...d) || 1; const along = (d[0] * ex[0] + d[1] * ex[1]); ops.push({ type: 'T', c: p, r: rad, v: [ex[0] * along * k, ex[1] * along * k] }); void l; };
   const shift = (p, vx, vy, rad) => ops.push({ type: 'T', c: p, r: rad, v: [ex[0] * vx + ey[0] * vy, ex[1] * vx + ey[1] * vy] });
   const pair = (iL, iR, fn) => { fn(P(pts, iL), -1); fn(P(pts, iR), 1); };
-  const V = (k) => vals[k] || 0;
+  // respuesta más suave: la mitad de fuerza y más precisión en valores bajos
+  const V = (k) => { const v = vals[k] || 0; return Math.sign(v) * Math.pow(Math.abs(v), 1.25) * 0.5; };
   const eyeC = (side) => side < 0 ? avg(pts, [33, 133, 159, 145]) : avg(pts, [362, 263, 386, 374]);
   const eyeW = dist(P(pts, 33), P(pts, 133));
 

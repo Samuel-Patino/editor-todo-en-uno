@@ -1,14 +1,13 @@
 // Selectivo: puntos de control. Cada punto ajusta (brillo, contraste, saturación…) sólo la zona que lo rodea,
 // con tamaño regulable, varios puntos, se pueden mover y el efecto se ve en tiempo real.
-import { h, toast, busy, canvas } from '../core/ui.js';
+import { h, busy, canvas } from '../core/ui.js';
 import { icon } from '../core/icons.js';
 import { renderFull, defaultAdj, addAdj, isAdjIdentity } from '../core/gl.js';
 
-const PARAMS = [
-  ['brightness', 'Brillo'], ['contrast', 'Contraste'], ['saturation', 'Saturación'], ['clarity', 'Estructura'],
-  ['exposure', 'Exposición'], ['shadows', 'Sombras'], ['highlights', 'Luces'], ['temp', 'Temperatura'], ['tint', 'Tinte'], ['dehaze', 'Neblina'],
-];
-const LETTER = { brightness: 'B', contrast: 'C', saturation: 'S', clarity: 'E', exposure: 'X', shadows: 'Sm', highlights: 'L', temp: 'T', tint: 'Ti', dehaze: 'N' };
+import { ADJ_ITEMS } from './tools-basic.js';
+
+const PARAMS = ADJ_ITEMS.filter(([k]) => k !== 'vignette'); // [key, label, icon, min]
+const LABEL = Object.fromEntries(PARAMS.map(([k, l]) => [k, l]));
 
 /** máscara radial suave (casi gaussiana) */
 function radial(ctx, cx, cy, r) {
@@ -18,32 +17,55 @@ function radial(ctx, cx, cy, r) {
   return g;
 }
 const adjOf = (pt) => addAdj(defaultAdj(), Object.fromEntries(Object.entries(pt.adj).map(([k, v]) => [k, v / 100])), 1);
-const needMips = (pt) => !!(pt.adj.clarity || pt.adj.dehaze);
+const needMips = (pt) => !!(pt.adj.clarity || pt.adj.dehaze || pt.adj.glow || pt.adj.denoise);
 
 export const selectiveTool = {
   id: 'selective', label: 'Selectivo', icon: 'target',
   open(ed, panel) {
-    this.ed = ed; this.pts = []; this.sel = null; this.paramIdx = 1; this.cache = new Map(); this.undoS = []; this.redoS = []; this.last = '[]';
-    this.info = h('div', { class: 'hint' });
-    this.row = h('div', { class: 'tabs subtools mini' });
-    panel.append(this.row, this.info);
+    this.ed = ed; this.pts = []; this.sel = null; this.param = this.param || 'brightness'; this.cache = new Map(); this.undoS = []; this.redoS = []; this.last = '[]';
+    // fila de ajustes con icono (se desliza), igual que en Ajustar
+    this.row = ed.iconRow([{ id: 'size', label: 'Tamaño', icon: 'target' }, ...PARAMS.map(([k, label, ic]) => ({ id: k, label, icon: ic }))], this.param, (k) => { this.param = k; this.update(); }, null, { repeat: true });
+    panel.append(this.row);
     const self = this;
-    let drag = null;
+    let drag = null, press = null;
     ed.pointerTool = {
       down(p) {
         const hit = self.hit(p);
-        if (hit) { self.select(hit); drag = { pt: hit, ox: hit.x - p.nx, oy: hit.y - p.ny }; return; }
+        self.closeMenu();
+        if (hit) {
+          self.select(hit); drag = { pt: hit, ox: hit.x - p.nx, oy: hit.y - p.ny, sx: p.sx, sy: p.sy, moved: false };
+          // mantener presionado → menú Duplicar / Borrar
+          clearTimeout(press); press = setTimeout(() => { if (drag && !drag.moved) { const pt = drag.pt; drag = null; self.menu(pt); } }, 480);
+          return;
+        }
         if (p.nx < 0 || p.ny < 0 || p.nx > 1 || p.ny > 1) return;
         const pt = { x: p.nx, y: p.ny, r: self.sel ? self.sel.r : 0.18, adj: {} };
-        self.pts.push(pt); self.paramIdx = Math.max(1, self.paramIdx); self.select(pt); drag = { pt, ox: 0, oy: 0 };
-        self.update();
+        if (self.param === 'size') self.param = 'brightness';
+        self.pts.push(pt); self.select(pt); drag = { pt, ox: 0, oy: 0, moved: true };
+        self.row.setActive && self.row.setActive(self.param);
       },
-      move(p) { if (!drag) return; drag.pt.x = Math.min(1, Math.max(0, p.nx + drag.ox)); drag.pt.y = Math.min(1, Math.max(0, p.ny + drag.oy)); self.preview(); },
-      up() { drag = null; self.snap(); },
+      move(p) {
+        if (!drag) return;
+        if (!drag.moved) { if (Math.hypot(p.sx - drag.sx, p.sy - drag.sy) < 8 * p.uiScale) return; drag.moved = true; clearTimeout(press); }
+        drag.pt.x = Math.min(1, Math.max(0, p.nx + drag.ox)); drag.pt.y = Math.min(1, Math.max(0, p.ny + drag.oy)); self.preview(); },
+      up() { clearTimeout(press); drag = null; self.snap(); },
     };
     this.update();
   },
-  close(ed) { ed.pointerTool = null; this.cache = new Map(); clearTimeout(this._st); },
+  close(ed) { ed.pointerTool = null; this.cache = new Map(); clearTimeout(this._st); this.closeMenu(); },
+  /** menú flotante junto al punto (al mantenerlo presionado) */
+  menu(pt) {
+    const ed = this.ed, ir = ed.geo.img, r = ed.ovC.getBoundingClientRect();
+    const X = r.left + ((ir.x + pt.x * ir.w) / ed.geo.SW) * r.width, Y = r.top + ((ir.y + pt.y * ir.h) / ed.geo.SH) * r.height;
+    navigator.vibrate && navigator.vibrate(12);
+    const act = (fn) => (e) => { e.stopPropagation(); this.closeMenu(); fn(); };
+    const m = h('div', { class: 'pt-menu', style: { left: Math.max(8, Math.min(innerWidth - 188, X - 90)) + 'px', top: Math.max(8, Y - 64) + 'px' } },
+      h('button', { onpointerdown: act(() => { const c = { ...pt, adj: { ...pt.adj }, x: Math.min(1, pt.x + 0.06), y: Math.min(1, pt.y + 0.06) }; this.pts.push(c); this.select(c); this.preview(); this.snap(); }) }, icon('copy'), 'Duplicar'),
+      h('button', { onpointerdown: act(() => { this.pts = this.pts.filter((x) => x !== pt); this.sel = this.pts.at(-1) || null; this.update(); this.preview(); this.snap(); }) }, icon('trash'), 'Borrar'));
+    document.body.append(m); this._menu = m;
+    setTimeout(() => { this._menuOff = (e) => { if (!m.contains(e.target)) this.closeMenu(); }; document.addEventListener('pointerdown', this._menuOff, true); }, 0);
+  },
+  closeMenu() { if (this._menu) { this._menu.remove(); this._menu = null; } if (this._menuOff) { document.removeEventListener('pointerdown', this._menuOff, true); this._menuOff = null; } },
   // deshacer/rehacer dentro de la herramienta (añadir, mover, borrar puntos y cambios de ajuste)
   snapLater() { clearTimeout(this._st); this._st = setTimeout(() => this.snap(), 450); },
   snap() {
@@ -71,21 +93,13 @@ export const selectiveTool = {
   },
   select(pt) { this.sel = pt; this.update(); },
   update() {
-    const ed = this.ed, pt = this.sel;
-    this.row.innerHTML = '';
-    const btn = (ic, label, fn, dis) => h('button', { class: 'tab', onclick: fn, disabled: !!dis, style: dis ? { opacity: 0.4 } : null }, icon(ic), h('span', {}, label));
-    this.row.append(
-      btn('plus', 'Añadir', () => { toast('Toca la imagen donde quieras el punto'); }),
-      btn('copy', 'Duplicar', () => { const c = { ...pt, adj: { ...pt.adj }, x: Math.min(1, pt.x + 0.06), y: Math.min(1, pt.y + 0.06) }; this.pts.push(c); this.select(c); this.preview(); this.snap(); }, !pt),
-      btn('trash', 'Borrar punto', () => { this.pts = this.pts.filter((x) => x !== pt); this.sel = this.pts.at(-1) || null; this.update(); this.preview(); this.snap(); }, !pt));
-    this.info.textContent = !this.pts.length ? 'Toca la foto para poner un punto. Luego elige el ajuste (toca el nombre a la izquierda del slider) y cambia el tamaño de la zona con "Tamaño".'
-      : `${this.pts.length} punto${this.pts.length > 1 ? 's' : ''} · arrastra un punto para moverlo, toca otro para editarlo o toca fuera para añadir uno nuevo.`;
+    const ed = this.ed, pt = this.sel, k = this.param;
     if (!pt) { ed.setActionSlider(null); ed.requestRender(); return; }
-    const params = [
-      { label: 'Tamaño', min: 3, max: 100, def: 18, get: () => { this.paramIdx = 0; return Math.round(pt.r * 100); }, set: (v) => { pt.r = v / 100; this._showMask = performance.now() + 700; this.preview(); this.snapLater(); } },
-      ...PARAMS.map(([k, label], i) => ({ label, min: -100, max: 100, def: 0, get: () => { this.paramIdx = i + 1; return pt.adj[k] || 0; }, set: (v) => { pt.adj[k] = v; this.preview(); this.snapLater(); } })),
-    ];
-    ed.setActionSlider(params[Math.min(this.paramIdx, params.length - 1)], params);
+    if (k === 'size') ed.setActionSlider({ label: 'Tamaño', min: 3, max: 100, def: 18, get: () => Math.round(pt.r * 100), set: (v) => { pt.r = v / 100; this._showMask = performance.now() + 700; this.preview(); this.snapLater(); } });
+    else {
+      const it = PARAMS.find((x) => x[0] === k), min = it?.[3] ?? -100;
+      ed.setActionSlider({ label: LABEL[k], min, max: 100, def: 0, get: () => pt.adj[k] || 0, set: (v) => { pt.adj[k] = v; this.preview(); this.snapLater(); } });
+    }
     ed.requestRender();
   },
   /** imagen ajustada (vista previa) para un punto, en caché por valores de ajuste */
@@ -127,6 +141,7 @@ export const selectiveTool = {
       ctx.fillStyle = on ? '#ff3d77' : 'rgba(20,20,26,.75)'; ctx.fill();
       ctx.lineWidth = 2 * ui; ctx.strokeStyle = '#fff'; ctx.stroke();
       const k = Object.keys(pt.adj).find((a) => pt.adj[a]);
+      const LETTER = { [k]: (LABEL[k] || '•')[0] };
       ctx.fillStyle = '#fff'; ctx.font = `700 ${11 * ui}px system-ui,sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(k ? LETTER[k] || '•' : '+', x, y + 0.5 * ui);
     }
