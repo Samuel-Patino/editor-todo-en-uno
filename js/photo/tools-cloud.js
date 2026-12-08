@@ -88,7 +88,7 @@ function cloudTool({ id, label, icon: ic, presets = [], build, refs = false, hin
         const r = await G.generateImage({ prompt, images: [ed.base, ...this.refs], quality: this.quality, aspect: G.nearestRatio(ed.base.width, ed.base.height) });
         this.results.push(r); this.sel = this.results.length - 1; this.mix = 100;
         this.render(); this.preview();
-      } catch (e) { console.error(e); toast(e.message, 6000); } finally { b.close(); }
+      } catch (e) { console.error(e); this.G.showAiError(e); } finally { b.close(); }
     },
     pick(i) { this.sel = i; this.render(); this.preview(); },
     compose(W, H, base) {

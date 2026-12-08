@@ -84,7 +84,10 @@ export async function generateImage({ prompt, images = [], quality = 'high', asp
     if (!res.ok) {
       // modelo/versión inexistente o campo no admitido → probar la siguiente combinación
       if (res.status === 404 || (res.status === 400 && /not found|not supported|Unknown name|imageSize|image_size|Invalid JSON/i.test(emsg))) { lastErr = friendly(res.status, emsg); continue; }
-      throw new Error(friendly(res.status, emsg));
+      const err = new Error(friendly(res.status, emsg));
+      // nivel gratuito (sin facturación): los modelos de imagen tienen límite 0
+      if ((res.status === 429 && /free_tier|limit: ?0|FreeTier/i.test(emsg)) || /billing/i.test(emsg)) { err.code = 'billing'; err.message = 'Tu clave de Gemini está en el nivel gratuito: Google no permite generar imágenes sin facturación activa.'; }
+      throw err;
     }
     const cand = res.j?.candidates?.[0];
     const ps = cand?.content?.parts || [];
@@ -126,4 +129,18 @@ export function keyDialog() {
     };
     if (del) del.onclick = () => { setKey(''); done = true; mm.close(); toast('Clave borrada'); res(false); };
   });
+}
+
+/** Muestra un error de la IA. Si falta la facturación, explica cómo activarla. */
+export function showAiError(e) {
+  if (e?.code !== 'billing') { toast(e?.message || String(e), 6000); return; }
+  const body = h('div', {},
+    h('div', { class: 'hint', style: { lineHeight: '1.5', marginBottom: '10px' } },
+      'Google rechazó la imagen porque el proyecto de tu clave está en "Nivel gratuito", y Nano Banana no tiene uso gratis por API. ',
+      'Tu suscripción AI Pro sirve en la app de Gemini, pero no en otras apps.', h('br'), h('br'),
+      '1. Abre AI Studio › Claves de API.', h('br'),
+      '2. En tu proyecto pulsa "Configurar la facturación" y elige tu cuenta de facturación (la que tiene tus créditos de Google Cloud).', h('br'),
+      '3. Vuelve aquí y prueba de nuevo. No hace falta cambiar la clave.'),
+    h('a', { class: 'btn pri', href: 'https://aistudio.google.com/apikey', target: '_blank', rel: 'noopener', style: { display: 'block', textAlign: 'center', width: '100%' } }, 'Abrir AI Studio'));
+  modal('Falta activar la facturación', body);
 }

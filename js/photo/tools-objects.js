@@ -169,7 +169,7 @@ function removeTool(id, label, magic) {
       // motor de relleno: rápido (en el teléfono) o Nano Banana (Gemini, con tu clave)
       const ek = 'eto.removeEngine.' + id;
       this.engine = localStorage.getItem(ek) || (magic && localStorage.getItem('eto.geminiKey') ? 'ai' : 'fast');
-      panel.append(chips([{ id: 'fast', label: 'Rápido (en el teléfono)' }, { id: 'ai', label: '✨ Nano Banana (mejor)' }], this.engine, (e) => { this.engine = e; localStorage.setItem(ek, e); }));
+      panel.append(chips([{ id: 'fast', label: 'Rápido (en el teléfono)' }, { id: 'ai', label: '✨ Nano Banana (mejor)' }], this.engine, (e) => { this.engine = e; localStorage.setItem(ek, e); if (this.strokes.length || this.masks.length) this.run(ed); }));
       if (magic) {
         const row = ed.iconRow([{ id: 'tap', label: 'Tocar', icon: 'tap' }, { id: 'brush', label: 'Pincel', icon: 'brush' }, { id: 'erase', label: 'Quitar', icon: 'eraser' }], 'tap', (m) => { this.mode = m; });
         panel.append(row, h('div', { class: 'hint' }, 'Toca el objeto o persona y se borra solo. Con el pincel, pinta y suelta.'));
@@ -232,7 +232,10 @@ function removeTool(id, label, magic) {
           const { aiRemove } = await import('./tools-cloud.js');
           const ok = await aiRemove(ed, (w, h2, rx, ry, k) => this.buildMask(W, H, w, h2, rx, ry, k), (m) => b.set(null, m));
           if (ok) { this.done = true; b.close(); this.clear(ed); return; }
-        } catch (e) { console.error(e); toast(e.message + ' · uso el modo rápido', 5000); }
+        } catch (e) {
+          // no se usa el modo rápido a escondidas: la selección queda marcada para reintentar o cambiar de modo
+          console.error(e); b.close(); (await import('../core/gemini.js')).showAiError(e); return;
+        }
         b.set(null, 'Borrando y rellenando…');
       }
       try {
@@ -353,7 +356,7 @@ const expandTool = {
         const { aiExpand } = await import('./tools-cloud.js');
         const out = await aiExpand(ed, d);
         if (out) { ed.setBase(out, { noHistory: true }); return; }
-      } catch (e) { console.error(e); toast(e.message + ' · uso el relleno rápido', 5000); } finally { bb.close(); }
+      } catch (e) { console.error(e); bb.close(); (await import('../core/gemini.js')).showAiError(e); return; } finally { bb.close(); }
     }
     const b = busy('Generando bordes…');
     try {
