@@ -10,6 +10,7 @@ import { basicTools, ADJ_ITEMS, analyze, autoAdjust } from './tools-basic.js';
 import { beautyTools } from './tools-beauty.js';
 import { objectTools } from './tools-objects.js';
 import { overlayTool } from './tools-overlay.js';
+import { cloudTools } from './tools-cloud.js';
 
 const PREV_MAX = 2048;
 
@@ -40,7 +41,7 @@ export class PhotoEditor {
     this.tool = null; this.toolSrc = null; this.disp = null; this.pointerTool = null;
     this.view = { z: 1, tx: 0, ty: 0 };
     this.pointers = new Map();
-    this.tools = [...basicTools, ...beautyTools, ...objectTools, overlayTool];
+    this.tools = [...basicTools, ...beautyTools, ...objectTools, overlayTool, ...cloudTools];
     this.autoFn = (c) => autoAdjust(analyze(c));
     this.buildUI();
     this.ov = new OverlayController({
@@ -118,7 +119,7 @@ export class PhotoEditor {
   groups() {
     return {
       beauty: [
-        { id: 'look', label: 'Look IA', icon: 'look', soon: true }, { id: 'face', label: 'Cara', icon: 'face' },
+        { id: 'look', label: 'Look IA', icon: 'look' }, { id: 'face', label: 'Cara', icon: 'face' },
         { id: 'reshape', label: 'Reshape', icon: 'reshape' }, { id: 'makeup', label: 'Maquillaje', icon: 'makeup' }, { id: 'retouch', label: 'Retoque piel', icon: 'heal' },
         { id: 'wrinkles', label: 'Arrugas', icon: 'wrinkle' }, { id: 'facelift', label: 'Facelift', icon: 'lift' }, { id: 'hideface', label: 'Ocultar cara', icon: 'hide' },
         { id: 'skintone', label: 'Tono de piel', icon: 'skin' }, { id: 'expression', label: 'Expresión', icon: 'smile' }, { id: 'body', label: 'Cuerpo manual', icon: 'body' },
@@ -134,8 +135,8 @@ export class PhotoEditor {
       layout: [{ id: 'frames', label: 'Marcos', icon: 'frame' }, { id: 'canvas', label: 'Lienzo', icon: 'canvas' }, { id: 'crop', label: 'Recortar', icon: 'crop' }],
       remove: [{ id: 'remove', label: 'Normal', icon: 'eraser' }, { id: 'magicremove', label: 'Mágico', icon: 'magic' }, { id: 'mosaic', label: 'Mosaico', icon: 'mosaic' }],
       ai: [
-        { id: 'cutout', label: 'Recorte de fondo', icon: 'cutout' }, { id: 'expand', label: 'Expandir', icon: 'expand' }, { id: 'aiedit', label: 'Editor IA', icon: 'ai', soon: true },
-        { id: 'art', label: 'Arte IA', icon: 'palette', soon: true }, { id: 'avatar', label: 'Avatares', icon: 'avatar', soon: true },
+        { id: 'cutout', label: 'Recorte de fondo', icon: 'cutout' }, { id: 'expand', label: 'Expandir', icon: 'expand' }, { id: 'aiedit', label: 'Editor IA', icon: 'ai' },
+        { id: 'art', label: 'Arte IA', icon: 'palette' }, { id: 'avatar', label: 'Avatares', icon: 'avatar' },
       ],
     };
   }

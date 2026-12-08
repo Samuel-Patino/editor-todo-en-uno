@@ -1,12 +1,12 @@
 // Service worker: funcionamiento sin conexión.
 // - App: "stale-while-revalidate" (se actualiza sola en segundo plano).
 // - Librerías y modelos de IA: caché permanente tras la primera descarga.
-const VERSION = 'eto-v6';
+const VERSION = 'eto-v7';
 const CORE = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/core/ui.js', 'js/core/icons.js', 'js/core/gl.js', 'js/core/overlay.js', 'js/core/presets.js',
   'js/core/warp.js', 'js/core/ai.js', 'js/core/inpaint.js', 'js/core/heal.js', 'js/core/session.js', 'js/photo/snap.js', 'js/core/inpaint-worker.js', 'js/core/zip.js',
-  'js/photo/editor.js', 'js/photo/tools-overlay.js', 'js/core/recents.js', 'js/photo/tools-basic.js', 'js/photo/tools-beauty.js', 'js/photo/tools-objects.js',
+  'js/photo/editor.js', 'js/photo/tools-overlay.js', 'js/core/recents.js', 'js/photo/tools-basic.js', 'js/photo/tools-beauty.js', 'js/photo/tools-objects.js', 'js/photo/tools-cloud.js', 'js/core/gemini.js',
   'js/video/editor.js', 'js/video/export.js', 'js/video/audio.js', 'js/video/compose.js', 'vendor/mediabunny.min.mjs', 'js/collage.js', 'js/batch.js', 'js/teleprompter.js',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
 ];

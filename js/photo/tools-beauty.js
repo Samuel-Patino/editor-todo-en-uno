@@ -673,10 +673,8 @@ const bodyTool = {
   },
 };
 
-const lookTool = { id: 'look', label: 'Look IA', icon: 'look', history: false, open(ed, panel) { panel.append(soonBox('Look IA (cambiar peinado, estilo o maquillaje con IA generativa) requiere un modelo generativo en la nube. Está preparado como módulo para conectarlo más adelante. Mientras tanto usa Maquillaje, Cara y Filtros.')); } };
 
 export const beautyTools = [
-  lookTool,
   faceWarpTool('face', 'Cara', 'face', ['cara', 'ojos', 'nariz', 'cejas', 'boca'], 'Elige Cara, Ojos, Nariz, Cejas o Boca arriba. Los cambios sólo afectan a la zona detectada y se combinan entre sí.'),
   faceWarpTool('expression', 'Expresión', 'smile', ['expresion']),
   faceWarpTool('facelift', 'Facelift', 'lift', ['lift']),

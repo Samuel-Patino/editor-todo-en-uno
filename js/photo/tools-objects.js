@@ -320,7 +320,8 @@ const expandTool = {
         else { const [x, y] = a.split(':').map(Number), A = x / y; this.pad = { l: 0, r: 0, t: 0, b: 0 }; if (W / H > A) { const nh = W / A; this.pad.t = this.pad.b = (nh - H) / 2 / H; } else { const nw = H * A; this.pad.l = this.pad.r = (nw - W) / 2 / W; } }
         upd();
       }),
-      h('div', { class: 'hint' }, 'Los bordes nuevos se rellenan con la propia foto; tus píxeles no se tocan.'));
+      chips([{ id: 'fast', label: 'Relleno rápido' }, { id: 'ai', label: '✨ Relleno con IA (Nano Banana)' }], this.fill || 'fast', (f) => { this.fill = f; }),
+      h('div', { class: 'hint' }, 'Los bordes nuevos se rellenan (rápido: con la propia foto, sin conexión; IA: se inventa el resto de la escena). Tus píxeles originales no se tocan.'));
     ed.setActionSlider({ label: 'Ampliar', min: 0, max: 60, def: 15, fmt: (v) => v + '%', get: () => Math.round(this.pad.l * 100), set: (v) => { const k = v / 100; this.pad = { l: k, r: k, t: k, b: k }; upd(); } });
     upd();
   },
@@ -334,6 +335,14 @@ const expandTool = {
   async apply(ed) {
     const W = ed.base.width, H = ed.base.height, d = this.dims(W, H);
     if (d.W === W && d.H === H) return;
+    if (this.fill === 'ai') {
+      const bb = busy('Ampliando la escena con Nano Banana… (10–40 s)');
+      try {
+        const { aiExpand } = await import('./tools-cloud.js');
+        const out = await aiExpand(ed, d);
+        if (out) { ed.setBase(out, { noHistory: true }); return; }
+      } catch (e) { console.error(e); toast(e.message + ' · uso el relleno rápido', 5000); } finally { bb.close(); }
+    }
     const b = busy('Generando bordes…');
     try {
       // trabajo a resolución reducida para el relleno; los píxeles originales se copian intactos
@@ -353,13 +362,8 @@ const expandTool = {
   },
 };
 
-const soon = (id, label, ic, text) => ({ id, label, icon: ic, history: false, open(ed, panel) { panel.append(soonBox(text)); } });
-
 export const objectTools = [
   textTool, stickersTool, drawTool,
   removeTool('remove', 'Remover', false), removeTool('magicremove', 'Remover mágico', true),
   cutoutTool, expandTool,
-  soon('aiedit', 'Editor IA con referencia', 'ai', 'Editor IA con imagen de referencia: requiere un modelo generativo en la nube (p. ej. una API de edición de imágenes). El módulo está reservado para conectarlo; la app no envía tus fotos a ningún sitio hasta que lo actives.'),
-  soon('art', 'Arte IA', 'palette', 'Arte IA (convertir la foto en ilustración, anime, óleo…) llegará con el módulo de IA en la nube.'),
-  soon('avatar', 'Avatares', 'avatar', 'Avatares IA llegará con el módulo de IA en la nube.'),
 ];
