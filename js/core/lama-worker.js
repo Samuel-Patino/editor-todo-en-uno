@@ -6,10 +6,17 @@ const MODE = new URL(self.location.href).searchParams.get('ep') === 'webgpu' ? '
 
 let ort = null, session = null, ep = null, loading = null;
 
+// diagnóstico: avisa de que el worker arrancó y de cualquier error no capturado
+self.addEventListener('error', (e) => postMessage({ fatal: String(e.message || e) }));
+self.addEventListener('unhandledrejection', (e) => postMessage({ fatal: String(e.reason && e.reason.message || e.reason) }));
+postMessage({ hello: MODE, gpu: !!(self.navigator && navigator.gpu) });
+const log = (msg) => postMessage({ log: msg });
+
 /** descarga con progreso; usa la caché para que sólo se baje una vez */
 async function fetchCached(url, onp) {
   let cache = null;
-  try { cache = await caches.open('eto-models'); const hit = await cache.match(url); if (hit) return new Uint8Array(await hit.arrayBuffer()); } catch { /* sin Cache API */ }
+  try { cache = await caches.open('eto-models'); const hit = await cache.match(url); if (hit) { log('modelo en caché'); return new Uint8Array(await hit.arrayBuffer()); } } catch (e) { log('sin caché: ' + e); }
+  log('descargando modelo');
   const r = await fetch(url);
   if (!r.ok) throw new Error('No se pudo descargar la IA de borrado (' + r.status + ')');
   const total = +r.headers.get('content-length') || 0;
@@ -33,16 +40,20 @@ async function fetchCached(url, onp) {
 async function load() {
   if (session) return;
   if (!loading) loading = (async () => {
+    log('cargando motor ' + MODE);
     ort = await import(MODE === 'webgpu' ? BASE + 'ort/ort.webgpu.min.mjs' : BASE + 'ort/ort.wasm.min.mjs');
+    log('motor cargado; leyendo modelo');
     ort.env.wasm.wasmPaths = BASE + 'ort/';
     ort.env.wasm.numThreads = 1; // GitHub Pages no permite aislamiento entre orígenes (sin hilos)
     let model = await fetchCached(MODEL, (p) => postMessage({ progress: p, stage: 'download' }));
+    log('modelo listo (' + (model.length / 1048576).toFixed(1) + ' MB); creando sesión');
     postMessage({ stage: 'init' });
     const opts = (eps) => ({ executionProviders: eps, graphOptimizationLevel: 'all', extra: { session: { disable_quant_qdq: '1' } } });
     if (MODE === 'webgpu' && self.navigator && navigator.gpu) {
-      try { session = await ort.InferenceSession.create(model, opts(['webgpu'])); ep = 'webgpu'; model = null; return; } catch (e) { console.warn('LaMa WebGPU no disponible, uso WASM', e); }
+      try { session = await ort.InferenceSession.create(model, opts(['webgpu'])); ep = 'webgpu'; model = null; return; } catch (e) { log('WebGPU falló: ' + (e && e.message || e)); }
     }
     session = await ort.InferenceSession.create(model, opts(['wasm'])); ep = 'wasm'; model = null;
+    log('sesión creada (' + ep + ')');
   })().catch((e) => { loading = null; throw e; });
   await loading;
 }

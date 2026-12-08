@@ -64,6 +64,7 @@ function home() {
       quick('cut', 'Corte automático', soonMsg('Corte automático'), true),
       quick('script', 'Guion a video', soonMsg('Guion a video'), true),
       quick('cloud', 'Nube', soonMsg('Espacio en la nube'), true),
+      quick('info', 'Diagnóstico', () => { location.href = 'diag.html'; }),
     ),
     h('div', { id: 'install-box' }),
     h('div', { class: 'note' }, h('b', {}, 'Sin pérdida de calidad. '),

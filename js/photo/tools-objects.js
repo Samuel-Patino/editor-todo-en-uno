@@ -232,15 +232,21 @@ function removeTool(id, label, magic) {
       try {
         // LaMa (IA de borrado en el teléfono); si no se puede cargar, relleno rápido
         let res = null;
+        // texto con segundos transcurridos: así se ve que sigue trabajando
+        let txt = 'Borrando con IA…', t0 = Date.now();
+        const tick = setInterval(() => b.set(null, `${txt} ${Math.round((Date.now() - t0) / 1000)} s`), 1000);
         try {
           const { lamaInpaint } = await import('../core/lama.js');
           res = await lamaInpaint(ed.base, maskAt, (m) => {
-            if (m.stage === 'download') b.set(m.progress, 'Descargando la IA de borrado (sólo la primera vez)…');
-            else if (m.stage === 'init') b.set(null, 'Preparando la IA de borrado…');
-            else if (m.stage === 'run') b.set(null, m.ep === 'wasm' ? 'Borrando con IA… (en el teléfono tarda unos 20–40 s)' : 'Borrando con IA…');
+            if (m.stage === 'download') { txt = 'Descargando la IA de borrado (sólo la primera vez)…'; b.set(m.progress); }
+            else if (m.stage === 'init') txt = 'Preparando la IA de borrado…';
+            else if (m.stage === 'run') txt = m.ep === 'wasm' ? 'Borrando con IA (tarda unos 20–40 s)…' : 'Borrando con IA…';
           });
+          clearInterval(tick);
         } catch (e) {
+          clearInterval(tick);
           console.warn('LaMa falló, uso el relleno rápido', e);
+          if (!/desactivada/.test(e.message)) toast('La IA de borrado falló (' + e.message + '): se usó el borrado rápido.', 4500);
           b.set(0, 'Borrando y rellenando…');
           const { inpaintMasked } = await import('../core/inpaint.js');
           res = await inpaintMasked(ed.base, maskAt, (p) => b.set(p));

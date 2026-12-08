@@ -20,6 +20,7 @@ export function takeCrash() { const c = lamaCrashed; lamaCrashed = false; return
     localStorage.removeItem(BUSY);
     markBad(busy);
     lamaCrashed = true;
+    try { localStorage.setItem('eto.lamaLogCrash', localStorage.getItem('eto.lamaLog') || '[]'); } catch { /* */ }
   } catch { /* */ }
 })();
 
@@ -43,33 +44,73 @@ export function lamaMode() {
   return 'webgpu';
 }
 
+// registro para diagnóstico (se ve en diag.html); el de la sesión anterior se guarda aparte
+const LOG = 'eto.lamaLog';
+let logBuf = [];
+try { const prev = localStorage.getItem(LOG); if (prev) localStorage.setItem(LOG + 'Prev', prev); localStorage.removeItem(LOG); } catch { /* */ }
+export function lamaLog(msg) {
+  logBuf.push(new Date().toTimeString().slice(0, 8) + ' ' + msg);
+  if (logBuf.length > 80) logBuf.shift();
+  try { localStorage.setItem(LOG, JSON.stringify(logBuf)); } catch { /* */ }
+}
+
 let worker = null, wmode = null, seq = 0;
 const pending = new Map();
+// vigilancia: si el worker no arranca o se queda parado, se cancela y se usa el borrado rápido
+const wd = { alive: false, born: 0, phase: 'start', since: 0, last: 0, timer: 0 };
+const LIMITS = { download: 40000, init: 150000, run: 240000 };
 
 function setBusy() { try { if (pending.size) localStorage.setItem(BUSY, wmode); else localStorage.removeItem(BUSY); } catch { /* */ } }
+
+function fail(msg, bad) {
+  lamaLog('FALLO: ' + msg + (bad ? ' → se desactiva ' + wmode : ''));
+  if (bad) markBad(wmode);
+  const err = new Error(msg);
+  for (const j of pending.values()) j.rej(err);
+  pending.clear();
+  freeLama();
+}
+function watch() {
+  if (wd.timer) return;
+  wd.timer = setInterval(() => {
+    if (!pending.size) { clearInterval(wd.timer); wd.timer = 0; return; }
+    const now = Date.now();
+    if (!wd.alive && now - wd.born > 20000) return fail('la IA de borrado no arrancó en este navegador', true);
+    if (wd.phase === 'download' && now - wd.last > LIMITS.download) return fail('la descarga se detuvo', false);
+    if ((wd.phase === 'init' || wd.phase === 'start') && wd.alive && now - wd.since > LIMITS.init) return fail('tardó demasiado en prepararse', true);
+    if (wd.phase === 'run' && now - wd.since > LIMITS.run) return fail('tardó demasiado en borrar', true);
+  }, 2000);
+}
+function phase(p) { if (wd.phase !== p) { wd.phase = p; wd.since = Date.now(); lamaLog('fase: ' + p); } wd.last = Date.now(); }
 
 function getWorker() {
   const mode = lamaMode();
   if (worker && wmode !== mode) freeLama();
   if (!worker) {
     wmode = mode;
+    Object.assign(wd, { alive: false, born: Date.now(), phase: 'start', since: Date.now(), last: Date.now() });
+    lamaLog('creando worker (' + mode + ') · ' + navigator.userAgent.replace('Mozilla/5.0 ', ''));
     worker = new Worker(new URL('./lama-worker.js?ep=' + mode, import.meta.url), { type: 'module' });
     worker.onmessage = (e) => {
       const m = e.data;
-      if (m.ready != null) { if (!m.ready && /memory|alloc|abort/i.test(m.error || '')) markBad(wmode); return; }
+      wd.last = Date.now();
+      if (m.hello) { wd.alive = true; lamaLog('worker arrancó (' + m.hello + ', WebGPU en worker: ' + (m.gpu ? 'sí' : 'no') + ')'); return; }
+      if (m.log) { lamaLog(m.log); return; }
+      if (m.fatal) { fail('error interno: ' + m.fatal, true); return; }
+      if (m.ready != null) { if (m.ready) phase('idle'); lamaLog(m.ready ? 'precargada (' + m.ep + ')' : 'precarga falló: ' + m.error); if (!m.ready && /memory|alloc|abort/i.test(m.error || '')) markBad(wmode); return; }
+      if (m.stage) phase(m.stage);
       if (m.id == null) { for (const j of pending.values()) j.onStage && j.onStage(m); return; } // descarga / preparación
       const job = pending.get(m.id);
       if (!job) return;
       if (m.stage || m.progress != null) job.onStage && job.onStage({ ...m, ep: m.ep || wmode });
-      if (m.done) { pending.delete(m.id); setBusy(); job.res(m); }
-      if (m.error) { pending.delete(m.id); if (/memory|alloc|abort/i.test(m.error)) markBad(wmode); setBusy(); job.rej(new Error(m.error)); }
+      if (m.done) { lamaLog('borrado OK en ' + Math.round((Date.now() - job.t0) / 100) / 10 + ' s (' + m.ep + ')'); phase('idle'); pending.delete(m.id); setBusy(); job.res(m); }
+      if (m.error) { lamaLog('error: ' + m.error); pending.delete(m.id); if (/memory|alloc|abort/i.test(m.error)) markBad(wmode); setBusy(); job.rej(new Error(m.error)); }
     };
     worker.onerror = (e) => {
       e.preventDefault && e.preventDefault();
-      const err = new Error(e.message || 'Error en la IA de borrado');
-      for (const j of pending.values()) j.rej(err);
-      pending.clear(); freeLama();
+      fail('el worker falló: ' + (e.message || 'sin detalle'), true);
     };
+    worker.onmessageerror = () => lamaLog('messageerror');
   }
   return worker;
 }
@@ -78,8 +119,11 @@ function runLama(image, mask, onStage) {
   return new Promise((res, rej) => {
     const id = ++seq;
     const w = getWorker();
-    pending.set(id, { res, rej, onStage }); setBusy();
+    pending.set(id, { res, rej, onStage, t0: Date.now() }); setBusy();
+    if (wd.phase === 'idle') phase('run');
+    lamaLog('trabajo ' + id + ' enviado');
     w.postMessage({ id, image, mask }, [image.buffer, mask.buffer]);
+    watch();
   });
 }
 
@@ -96,7 +140,7 @@ export function freeLama() {
  * Devuelve { rect, data: ImageData } de la zona modificada (o null si no hay máscara).
  */
 export async function lamaInpaint(base, maskAt, onStage) {
-  if (lamaMode() === 'off') throw new Error('LaMa desactivada en este dispositivo');
+  if (lamaMode() === 'off') { lamaLog('desactivada en este dispositivo: borrado rápido'); throw new Error('LaMa desactivada en este dispositivo'); }
   const W = base.width, H = base.height;
   // 1) caja del objeto a baja resolución
   const k0 = Math.min(1, 640 / Math.max(W, H)), sw = Math.max(1, Math.round(W * k0)), sh = Math.max(1, Math.round(H * k0));

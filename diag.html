@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0b0b0f">
+  <title>Diagnóstico · Editor Todo en Uno</title>
+  <style>
+    body { margin: 0; background: #0b0b0f; color: #eee; font: 14px/1.45 -apple-system, system-ui, sans-serif; padding: calc(env(safe-area-inset-top) + 12px) 14px 40px; }
+    h1 { font-size: 18px; margin: 4px 0 12px; }
+    h2 { font-size: 14px; margin: 18px 0 6px; color: #ff5c9a; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+    button, a.b { background: #24242c; color: #fff; border: 0; border-radius: 10px; padding: 10px 12px; font: inherit; text-decoration: none; }
+    button.pri { background: linear-gradient(90deg, #ff3d7f, #8b5cf6); }
+    pre { white-space: pre-wrap; word-break: break-word; background: #15151b; border-radius: 10px; padding: 10px; margin: 0; font: 12px/1.4 ui-monospace, Menlo, monospace; }
+    #timer { font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="row"><a class="b" href="./">‹ Volver</a></div>
+  <h1>Diagnóstico de la IA de borrado</h1>
+  <h2>Este dispositivo</h2>
+  <pre id="info">Leyendo…</pre>
+  <h2>Prueba en vivo</h2>
+  <div class="row">
+    <button class="pri" id="cpu">Probar modo CPU (iPhone)</button>
+    <button id="gpu">Probar modo GPU</button>
+  </div>
+  <div id="timer"></div>
+  <pre id="live">Pulsa una prueba. Tarda hasta un par de minutos la primera vez.</pre>
+  <h2>Último intento en el editor</h2>
+  <pre id="logs"></pre>
+  <div class="row">
+    <button id="reset">Reactivar la IA de borrado</button>
+    <button id="copy">Copiar informe</button>
+  </div>
+  <script type="module" src="js/diag.js"></script>
+</body>
+</html>
